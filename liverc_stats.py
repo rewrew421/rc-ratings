@@ -686,13 +686,14 @@ def rate_lineups(db, live):
         scope = class_of(make_key(split_label(x["label"])[0]))
         keys = [driver_of(make_key(n)) for n in x["names"]]
         drivers = [{"name": "Hidden driver", "rating": None} if k in hidden else
-                   {"name": n, "rating": round(ratings.get((OVERALL, k), start)), "new": (OVERALL, k) not in ratings}
+                   {"name": n, "rating": round(ratings.get((scope, k), start)), "new": (scope, k) not in ratings,
+                    "overall": round(ratings.get((OVERALL, k), start))}
                    for k, n in zip(keys, x["names"])]
         drivers.sort(key=lambda d: -(d["rating"] or 0))
         out.append({"n": x["n"], "label": x["label"], "drivers": drivers,
                     "state": "now" if i == now else "done" if i < now else "next",
-                    "sof": round(strength_of_field([ratings.get((OVERALL, k), start) for k in keys])),
-                    "class_sof": round(strength_of_field([ratings.get((scope, k), start) for k in keys]))})
+                    "sof": round(strength_of_field([ratings.get((scope, k), start) for k in keys])),
+                    "all_sof": round(strength_of_field([ratings.get((OVERALL, k), start) for k in keys]))})
     return {**live, "round": current_round, "waiting": waiting, "races": out}
 
 
@@ -803,6 +804,7 @@ table{border-collapse:collapse;width:100%;font-size:.92rem}
 th,td{padding:8px 12px;text-align:right;white-space:nowrap}
 th{color:var(--soft);font-weight:600}
 th:first-child,td:first-child{text-align:left;white-space:normal;min-width:190px}
+.fit th:first-child,.fit td:first-child{min-width:0}
 tbody tr{border-top:1px solid var(--line)}
 .more{display:block;width:100%;margin-top:10px;padding:10px;border:1px solid var(--line);border-radius:8px;background:var(--card)}
 @media(min-width:640px){.tiles{grid-template-columns:repeat(6,1fr)}}
@@ -812,6 +814,7 @@ const D=/*DATA*/null;
 const app=document.getElementById('app');
 const esc=s=>String(s??'').replace(/[&<>"']/g,c=>'&#'+c.charCodeAt(0)+';');
 const val=(v,s='')=>v===null||v===undefined?'–':v+s;
+const overallOf=new Map(D.stats.filter(s=>s.scope==='').map(s=>[s.driver,s.rating]));
 const signed=n=>n>0?'+'+n:n<0?'−'+-n:'0';
 const tone=n=>n>0?'up':n<0?'down':'soft';
 const byDriver=new Map();
@@ -825,7 +828,7 @@ function picker(){return `<select id="scope" aria-label="Class"><option value=""
 function board(){
   const all=D.stats.filter(s=>s.scope===state.scope&&s.rating!==null);
   const rows=all.map((s,i)=>({...s,rank:i+1})).filter(s=>s.name.toLowerCase().includes(state.query.toLowerCase()));
-  document.getElementById('list').innerHTML=rows.length?`<ol class="board">${rows.slice(0,state.limit).map(s=>{const c=lastChange(s.driver);return `<li><button data-driver="${esc(s.driver)}"><span class="rank">${s.rank}</span><span><span class="name">${esc(s.name)}</span><br><span class="soft small">${s.mains} mains, ${s.wins} wins${s.rated<D.provisional?', provisional':''}</span></span><span class="rating">${s.rating}<span class="small ${tone(c)}">${signed(c)}</span></span></button></li>`}).join('')}</ol>${rows.length>state.limit?'<button class="more" id="more">Show more drivers</button>':''}`:'<p>No rated drivers match. Try a shorter name or another class.</p>';
+  document.getElementById('list').innerHTML=rows.length?`<ol class="board">${rows.slice(0,state.limit).map(s=>{const c=lastChange(s.driver);return `<li><button data-driver="${esc(s.driver)}"><span class="rank">${s.rank}</span><span><span class="name">${esc(s.name)}</span><br><span class="soft small">${s.mains} mains, ${s.wins} wins${s.rated<D.provisional?', provisional':''}${state.scope?`<br>Overall rating ${val(overallOf.get(s.driver))}`:''}</span></span><span class="rating">${s.rating}<span class="small ${tone(c)}">${signed(c)}</span></span></button></li>`}).join('')}</ol>${rows.length>state.limit?'<button class="more" id="more">Show more drivers</button>':''}`:'<p>No rated drivers match. Try a shorter name or another class.</p>';
 }
 function home(){
   app.innerHTML=`<h1>${esc(D.title)}</h1><div class="soft small">${Object.keys(D.races).length} races, updated ${esc(D.made)}</div>${D.live?'<p><a href="live.html" style="color:var(--accent);font-weight:600">Live race strength of field</a></p>':''}${D.note?`<div class="note small">${esc(D.note)}</div>`:''}<div class="bar"><input id="q" type="search" placeholder="Find a driver" aria-label="Find a driver" value="${esc(state.query)}">${picker()}</div><div id="list"></div><p class="soft small">The small number is the change from each driver’s last rated race. Provisional means fewer than ${D.provisional} rated races.</p>`;
@@ -846,7 +849,9 @@ function profile(){
   const lines=linesFor(state.driver),rated=lines.filter(ratingOf);
   const points=rated.map(l=>{const r=D.races[l.race],q=ratingOf(l);return{y:q[1],d:r.date,t:`${r.date}: ${q[1]} (${signed(q[1]-q[0])}), ${r.label}`}});
   const tiles=[['Mains',s.mains],['Main wins',s.wins],['A-main wins',s.awins],['A-main podiums',s.podiums],['A-main TQs',s.tqs],['Avg finish',val(s.avg_finish)],['Avg places gained',val(s.avg_gain)],['Consistency',val(s.consistency,'%')],['Peak rating',val(s.peak)],['Laps',s.laps.toLocaleString()],['Events',s.events],['No-shows',s.dns]];
-  app.innerHTML=`<button class="back" id="back">← All drivers</button><div class="head"><div><h1>${esc(s.name)}</h1><div class="soft small">${s.last?'Last raced '+esc(s.last):'No starts yet'}${s.rated<D.provisional?', provisional rating':''}</div></div><div class="big">${val(s.rating)}</div></div><div class="bar">${picker()}</div>${chart(points)}<div class="tiles">${tiles.map(([k,v])=>`<div><span class="soft small">${k}</span><b>${v}</b></div>`).join('')}</div><h2>Races</h2><div class="wrap"><table><thead><tr><th>Race</th><th>Finish</th><th>Qual</th><th>Laps/Time</th><th>Fast lap</th><th>Field</th><th>Rating</th></tr></thead><tbody>${lines.slice().reverse().slice(0,state.races).map(l=>{const r=D.races[l.race],q=ratingOf(l),c=q?q[1]-q[0]:0;return `<tr><td>${esc(r.label)}<br><span class="soft small">${esc(r.date)}, ${esc(r.track)}</span></td><td>${l.dns?'DNS':l.pos+' of '+r.starters}</td><td>${val(l.qual)}</td><td>${esc(l.result)}</td><td>${l.fast===null?'–':l.fast.toFixed(3)}</td><td>${q?q[2]:'–'}</td><td>${q?`${q[1]} <span class="${tone(c)}">${signed(c)}</span>`:'–'}</td></tr>`}).join('')}</tbody></table></div>${lines.length>state.races?'<button class="more" id="moreraces">Show more races</button>':''}<p class="soft small">Field is the strength of the field: the average rating of everyone entered, weighted the way iRacing does it.</p>`;
+  const mine=D.stats.filter(x=>x.driver===state.driver&&x.rating!==null).sort((a,b)=>(a.scope!=='')-(b.scope!=='')||b.rated-a.rated);
+  const byClass=mine.length?`<h2>Overall and class ratings</h2><div class="wrap"><table class="fit"><thead><tr><th>Class</th><th>Rating</th><th>Peak</th><th>Rated races</th></tr></thead><tbody>${mine.map(x=>`<tr><td>${x.scope?esc(D.classes[x.scope]):'<b>Overall</b>'}${x.rated<D.provisional?' <span class="soft small">provisional</span>':''}</td><td><b>${x.rating}</b></td><td>${x.peak}</td><td>${x.rated}</td></tr>`).join('')}</tbody></table></div>`:'';
+  app.innerHTML=`<button class="back" id="back">← All drivers</button><div class="head"><div><h1>${esc(s.name)}</h1><div class="soft small">${s.last?'Last raced '+esc(s.last):'No starts yet'}${s.rated<D.provisional?', provisional rating':''}</div></div><div class="big">${val(s.rating)}<div class="soft small" style="font-weight:500;letter-spacing:0;margin-top:6px;text-align:right">${state.scope?`${esc(D.classes[state.scope])}<br>Overall ${val(overallOf.get(s.driver))}`:'Overall'}</div></div></div><div class="bar">${picker()}</div>${chart(points)}<div class="tiles">${tiles.map(([k,v])=>`<div><span class="soft small">${k}</span><b>${v}</b></div>`).join('')}</div>${byClass}<h2>Races</h2><div class="wrap"><table><thead><tr><th>Race</th><th>Finish</th><th>Qual</th><th>Laps/Time</th><th>Fast lap</th><th>Field</th><th>Rating</th></tr></thead><tbody>${lines.slice().reverse().slice(0,state.races).map(l=>{const r=D.races[l.race],q=ratingOf(l),c=q?q[1]-q[0]:0;return `<tr><td>${esc(r.label)}<br><span class="soft small">${esc(r.date)}, ${esc(r.track)}</span></td><td>${l.dns?'DNS':l.pos+' of '+r.starters}</td><td>${val(l.qual)}</td><td>${esc(l.result)}</td><td>${l.fast===null?'–':l.fast.toFixed(3)}</td><td>${q?q[2]:'–'}</td><td>${q?`${q[1]} <span class="${tone(c)}">${signed(c)}</span>`:'–'}</td></tr>`}).join('')}</tbody></table></div>${lines.length>state.races?'<button class="more" id="moreraces">Show more races</button>':''}<p class="soft small">Field is the strength of the field: the average rating of everyone entered, weighted the way iRacing does it.</p>`;
   const svg=document.getElementById('plot');
   if(svg){const pts=svg.querySelector('polyline').getAttribute('points').split(' ').map(p=>p.split(','));
     svg.onpointermove=svg.onpointerdown=e=>{const b=svg.getBoundingClientRect(),px=(e.clientX-b.left)/b.width*svg.viewBox.baseVal.width;let k=0;pts.forEach((p,i)=>{if(Math.abs(p[0]-px)<Math.abs(pts[k][0]-px))k=i});const dot=document.getElementById('dot');dot.setAttribute('cx',pts[k][0]);dot.setAttribute('cy',pts[k][1]);document.getElementById('read').textContent=points[k].t}}
@@ -877,23 +882,23 @@ a{color:var(--accent);font-weight:600}
 .sof{font-size:4rem;font-weight:750;line-height:1;letter-spacing:-.04em}
 .now table{margin-top:14px;font-size:1rem}
 .now td:first-child{min-width:0;font-weight:600;overflow-wrap:anywhere}
-.now td{padding:8px 0}
+.now td,.now th{padding:8px 0 8px 14px}.now td:first-child,.now th:first-child{padding-left:0;min-width:0}.now td:nth-child(2){font-weight:700}
 details summary{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:12px;align-items:center;padding:12px 14px;cursor:pointer;list-style:none}
 details summary::-webkit-details-marker{display:none}
-details table{margin:0 0 8px}details td{padding:5px 14px}details td:first-child{min-width:0}
+details table{margin:0 0 8px}details td,details th{padding:5px 14px}details td:first-child,details th:first-child{min-width:0;overflow-wrap:anywhere}
 .board b{font-size:1.2rem}
 .over .name,.over b{color:var(--soft)}
 </style></head><body><main>
 <h1>Live strength of field</h1>
 <div class="soft small" id="sub">TRACK</div>
 <div id="app"><p>Loading…</p></div>
-<p class="soft small">Strength of field is the average driver rating in a race, weighted the way iRacing does it. New drivers count as 1350. A race moves to finished when LiveRC posts its result, so this page can run a few minutes behind the track. Only mains change ratings.</p>
+<p class="soft small">Class is the rating in that race’s car class. Overall covers every class the driver races. The big strength of field numbers use class ratings. Strength of field is the average rating of the drivers in a race, weighted the way iRacing does it. Drivers new to a class count as 1350. A race moves to finished when LiveRC posts its result, so this page can run a few minutes behind the track. Only mains change ratings.</p>
 <p><a href="./">All driver ratings</a></p>
 </main>
 <script>
 const esc=s=>String(s??'').replace(/[&<>"']/g,c=>'&#'+c.charCodeAt(0)+';');
 const app=document.getElementById('app');let D=null,failed=false;const open=new Set();
-const people=r=>`<table><tbody>${r.drivers.map(d=>`<tr><td>${esc(d.name)}${d.new?' <span class="soft small">new</span>':''}</td><td>${d.rating??'–'}</td></tr>`).join('')}</tbody></table>`;
+const people=r=>`<table><thead><tr><th>Driver</th><th>Class</th><th>Overall</th></tr></thead><tbody>${r.drivers.map(d=>`<tr><td>${esc(d.name)}${d.new?' <span class="soft small">new to class</span>':''}</td><td>${d.rating??'–'}</td><td class="soft">${d.overall??'–'}</td></tr>`).join('')}</tbody></table>`;
 function ago(t){const m=Math.max(0,Math.round((Date.now()/1000-t)/60));return m<1?'just now':m===1?'1 minute ago':m<60?m+' minutes ago':m<120?'over an hour ago':Math.floor(m/60)+' hours ago'}
 function draw(){
   if(!D){app.innerHTML=failed?'<p>Could not load the race. Check your signal. This page keeps trying.</p>':'<p>Loading…</p>';return}
@@ -904,7 +909,7 @@ function draw(){
   const row=r=>`<li class="${r.state==='done'?'over':''}"><details data-n="${r.n}"${open.has(String(r.n))?' open':''}><summary><span><span class="name">${r.n}. ${esc(r.label)}</span><br><span class="soft small">${r.drivers.length} drivers</span></span><b>${r.sof}</b></summary>${people(r)}</details></li>`;
   const list=(t,s)=>{const x=D.races.filter(r=>r.state===s);return x.length?`<h2>${t}</h2><ol class="board">${x.map(row).join('')}</ol>`:''};
   const quiet=Date.now()/1000-D.changed>40*60;
-  app.innerHTML=(now?`<div class="now"><div class="tag">Race ${now.n}, on track or up next</div><h2>${esc(now.label)}</h2><div class="sof">${now.sof}</div><div class="soft small">Strength of field, ${now.drivers.length} drivers. By class ratings: ${now.class_sof}</div>${people(now)}</div>`:`<div class="now"><h2>${esc(D.round)} finished</h2><p class="soft">If there is another round, it shows up here when the lineups are posted.</p></div>`)+`<p class="soft small">Last change ${ago(D.changed)}.${quiet&&now?' Racing may be on a break, or this page may be behind.':''}</p>`+list('Coming up','next')+list('Finished this round','done');
+  app.innerHTML=(now?`<div class="now"><div class="tag">Race ${now.n}, on track or up next</div><h2>${esc(now.label)}</h2><div class="sof">${now.sof}</div><div class="soft small">Strength of field, ${now.drivers.length} drivers. Using overall ratings: ${now.all_sof??'–'}</div>${people(now)}</div>`:`<div class="now"><h2>${esc(D.round)} finished</h2><p class="soft">If there is another round, it shows up here when the lineups are posted.</p></div>`)+`<p class="soft small">Last change ${ago(D.changed)}.${quiet&&now?' Racing may be on a break, or this page may be behind.':''}</p>`+list('Coming up','next')+list('Finished this round','done');
 }
 app.addEventListener('toggle',e=>{const n=e.target.dataset.n;if(n)e.target.open?open.add(n):open.delete(n)},true);
 let round='';
