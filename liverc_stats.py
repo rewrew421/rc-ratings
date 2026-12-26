@@ -572,6 +572,10 @@ def hide_drivers(db, data, names):
     driver_of = aliases(db, "driver")
     hidden = {driver_of(make_key(n)) for n in names if n.strip()}
     found = {s["driver"] for s in data["stats"]} & hidden
+    for line in data["lines"]:
+        if line["driver"] in hidden:
+            race = data["races"][line["race"]]
+            race["hidden"] = race.get("hidden", 0) + 1
     for part in ("stats", "lines"):
         data[part] = [x for x in data[part] if x["driver"] not in hidden]
     return len(found)
@@ -869,6 +873,12 @@ th{color:var(--soft);font-weight:600}
 th:first-child,td:first-child{text-align:left;white-space:normal;min-width:190px}
 .fit th:first-child,.fit td:first-child{min-width:0}
 tbody tr{border-top:1px solid var(--line)}
+.link{background:none;border:0;padding:0;text-align:left;color:var(--accent);font-weight:600;overflow-wrap:anywhere}
+.pick{cursor:pointer}.pick:hover,.me{background:var(--track)}
+.tiles.two{grid-template-columns:1fr 1fr}
+.res td{vertical-align:top}.wrap .res th:first-child,.wrap .res td:first-child{min-width:170px}
+.fin{display:flex;gap:10px}.pos{min-width:1.3em;text-align:right;font-weight:700}
+.chg{display:block;font-weight:700;font-size:.92rem}
 .more{display:block;width:100%;margin-top:10px;padding:10px;border:1px solid var(--line);border-radius:8px;background:var(--card)}
 @media(min-width:640px){.tiles{grid-template-columns:repeat(6,1fr)}}
 </style></head><body><main id="app"></main>
@@ -883,7 +893,11 @@ const tone=n=>n>0?'up':n<0?'down':'soft';
 const byDriver=new Map();
 for(const l of D.lines){if(!byDriver.has(l.driver))byDriver.set(l.driver,[]);byDriver.get(l.driver).push(l)}
 const classes=Object.entries(D.classes).sort((a,b)=>a[1].localeCompare(b[1]));
-const state={scope:'',query:'',driver:null,limit:100,races:25};
+const state={scope:'',query:'',driver:null,race:null,limit:100,races:25};
+const byRace=new Map();
+for(const l of D.lines){if(!byRace.has(l.race))byRace.set(l.race,[]);byRace.get(l.race).push(l)}
+const nameOf=new Map(D.stats.map(s=>[s.driver,s.name]));
+const moved=q=>q?`<b>${q[1]}</b><span class="chg ${tone(q[1]-q[0])}">${signed(q[1]-q[0])}</span>`:'–';
 const linesFor=d=>byDriver.get(d).filter(l=>!state.scope||D.races[l.race].cls===state.scope);
 const ratingOf=l=>state.scope?l.cls:l.all;
 function lastChange(d){const l=linesFor(d).filter(ratingOf).at(-1);return l?ratingOf(l)[1]-ratingOf(l)[0]:0}
@@ -914,17 +928,27 @@ function profile(){
   const tiles=[['Mains',s.mains],['Main wins',s.wins],['A-main wins',s.awins],['A-main podiums',s.podiums],['A-main TQs',s.tqs],['Avg finish',val(s.avg_finish)],['Avg places gained',val(s.avg_gain)],['Consistency',val(s.consistency,'%')],['Peak rating',val(s.peak)],['Laps',s.laps.toLocaleString()],['Events',s.events],['No-shows',s.dns]];
   const mine=D.stats.filter(x=>x.driver===state.driver&&x.rating!==null).sort((a,b)=>(a.scope!=='')-(b.scope!=='')||b.rated-a.rated);
   const byClass=mine.length?`<h2>Overall and class ratings</h2><div class="wrap"><table class="fit"><thead><tr><th>Class</th><th>Rating</th><th>Peak</th><th>Rated races</th></tr></thead><tbody>${mine.map(x=>`<tr><td>${x.scope?esc(D.classes[x.scope]):'<b>Overall</b>'}${x.rated<D.provisional?' <span class="soft small">provisional</span>':''}</td><td><b>${x.rating}</b></td><td>${x.peak}</td><td>${x.rated}</td></tr>`).join('')}</tbody></table></div>`:'';
-  app.innerHTML=`<button class="back" id="back">← All drivers</button><div class="head"><div><h1>${esc(s.name)}</h1><div class="soft small">${s.last?'Last raced '+esc(s.last):'No starts yet'}${s.rated<D.provisional?', provisional rating':''}</div></div><div class="big">${val(s.rating)}<div class="soft small" style="font-weight:500;letter-spacing:0;margin-top:6px;text-align:right">${state.scope?`${esc(D.classes[state.scope])}<br>Overall ${val(overallOf.get(s.driver))}`:'Overall'}</div></div></div><div class="bar">${picker()}</div>${chart(points)}<div class="tiles">${tiles.map(([k,v])=>`<div><span class="soft small">${k}</span><b>${v}</b></div>`).join('')}</div>${byClass}<h2>Races</h2><div class="wrap"><table><thead><tr><th>Race</th><th>Finish</th><th>Qual</th><th>Laps/Time</th><th>Fast lap</th><th>Field</th><th>Rating</th></tr></thead><tbody>${lines.slice().reverse().slice(0,state.races).map(l=>{const r=D.races[l.race],q=ratingOf(l),c=q?q[1]-q[0]:0;return `<tr><td>${esc(r.label)}<br><span class="soft small">${esc(r.date)}, ${esc(r.track)}</span></td><td>${l.dns?'DNS':l.pos+' of '+r.starters}</td><td>${val(l.qual)}</td><td>${esc(l.result)}</td><td>${l.fast===null?'–':l.fast.toFixed(3)}</td><td>${q?q[2]:'–'}</td><td>${q?`${q[1]} <span class="${tone(c)}">${signed(c)}</span>`:'–'}</td></tr>`}).join('')}</tbody></table></div>${lines.length>state.races?'<button class="more" id="moreraces">Show more races</button>':''}<p class="soft small">Field is the strength of the field: the average rating of everyone entered, weighted the way iRacing does it.</p>`;
+  app.innerHTML=`<button class="back" id="back">← All drivers</button><div class="head"><div><h1>${esc(s.name)}</h1><div class="soft small">${s.last?'Last raced '+esc(s.last):'No starts yet'}${s.rated<D.provisional?', provisional rating':''}</div></div><div class="big">${val(s.rating)}<div class="soft small" style="font-weight:500;letter-spacing:0;margin-top:6px;text-align:right">${state.scope?`${esc(D.classes[state.scope])}<br>Overall ${val(overallOf.get(s.driver))}`:'Overall'}</div></div></div><div class="bar">${picker()}</div>${chart(points)}<div class="tiles">${tiles.map(([k,v])=>`<div><span class="soft small">${k}</span><b>${v}</b></div>`).join('')}</div>${byClass}<h2>Races</h2><p class="soft small">Tap a race to see its full results.</p><div class="wrap"><table><thead><tr><th>Race</th><th>Finish</th><th>Qual</th><th>Laps/Time</th><th>Fast lap</th><th>Field</th><th>Rating</th></tr></thead><tbody>${lines.slice().reverse().slice(0,state.races).map(l=>{const r=D.races[l.race],q=ratingOf(l),c=q?q[1]-q[0]:0;return `<tr class="pick" data-race="${l.race}"><td><button class="link" data-race="${l.race}">${esc(r.label)}</button><br><span class="soft small">${esc(r.date)}, ${esc(r.track)}</span></td><td>${l.dns?'DNS':l.pos+' of '+r.starters}</td><td>${val(l.qual)}</td><td>${esc(l.result)}</td><td>${l.fast===null?'–':l.fast.toFixed(3)}</td><td>${q?q[2]:'–'}</td><td>${q?`${q[1]} <span class="${tone(c)}">${signed(c)}</span>`:'–'}</td></tr>`}).join('')}</tbody></table></div>${lines.length>state.races?'<button class="more" id="moreraces">Show more races</button>':''}<p class="soft small">Field is the strength of the field: the average rating of everyone entered, weighted the way iRacing does it.</p>`;
   const svg=document.getElementById('plot');
   if(svg){const pts=svg.querySelector('polyline').getAttribute('points').split(' ').map(p=>p.split(','));
     svg.onpointermove=svg.onpointerdown=e=>{const b=svg.getBoundingClientRect(),px=(e.clientX-b.left)/b.width*svg.viewBox.baseVal.width;let k=0;pts.forEach((p,i)=>{if(Math.abs(p[0]-px)<Math.abs(pts[k][0]-px))k=i});const dot=document.getElementById('dot');dot.setAttribute('cx',pts[k][0]);dot.setAttribute('cy',pts[k][1]);document.getElementById('read').textContent=points[k].t}}
 }
-const draw=()=>state.driver===null?home():profile();
+function race(){
+  const r=D.races[state.race],lines=byRace.get(state.race).slice().sort((a,b)=>a.dns-b.dns||a.pos-b.pos),q=lines.find(l=>l.cls),extra=r.hidden||0;
+  const back=state.driver===null?'All drivers':nameOf.get(state.driver);
+  app.innerHTML=`<button class="back" id="back">← ${esc(back)}</button><h1>${esc(r.label)}</h1><div class="soft small">${esc([r.date,r.event,r.track].filter(Boolean).join(', '))}</div>${q?`<div class="tiles two"><div><span class="soft small">Field, class ratings</span><b>${q.cls[2]}</b></div><div><span class="soft small">Field, overall ratings</span><b>${q.all[2]}</b></div></div>`:'<p class="soft">This race did not change ratings.</p>'}<h2>Results</h2><div class="wrap"><table class="res"><thead><tr><th>Finish</th><th>Class</th><th>Overall</th><th>Fast lap</th><th>Qual</th><th>Consistency</th></tr></thead><tbody>${lines.map(l=>`<tr class="${l.driver===state.driver?'me':''}"><td><span class="fin"><span class="pos">${l.dns?'–':l.pos}</span><span><button class="link" data-driver="${esc(l.driver)}">${esc(nameOf.get(l.driver))}</button><br><span class="soft small">${l.dns?'Did not start':esc(l.result)}</span></span></span></td><td>${moved(l.cls)}</td><td>${moved(l.all)}</td><td>${l.fast===null?'–':l.fast.toFixed(3)}</td><td>${val(l.qual)}</td><td>${val(l.cons,'%')}</td></tr>`).join('')}</tbody></table></div><p class="soft small">${q?'Ratings are what each driver had right after this race, with the gain or loss below. ':''}${extra?`${extra} hidden ${extra===1?'driver is':'drivers are'} not shown. `:''}Tap a driver to see their page.</p>`;
+}
+const draw=()=>state.race!==null?race():state.driver===null?home():profile();
+const keep=()=>({scope:state.scope,query:state.query,driver:state.driver,race:state.race,limit:state.limit,races:state.races});
+function go(change){history.replaceState({...keep(),y:scrollY},'');Object.assign(state,change);history.pushState(keep(),'');draw();scrollTo(0,0)}
+addEventListener('popstate',e=>{if(!e.state)return;const {y,...rest}=e.state;Object.assign(state,rest);draw();scrollTo(0,y||0)});
+history.scrollRestoration='manual';history.replaceState(keep(),'');
 app.addEventListener('input',e=>{if(e.target.id==='q'){state.query=e.target.value;state.limit=100;board()}});
 app.addEventListener('change',e=>{if(e.target.id==='scope'){state.scope=e.target.value;state.limit=100;draw()}});
-app.addEventListener('click',e=>{const b=e.target.closest('button');if(!b)return;
-  if(b.dataset.driver!==undefined){state.driver=b.dataset.driver;state.races=25;draw();scrollTo(0,0)}
-  else if(b.id==='back'){state.driver=null;draw()}
+app.addEventListener('click',e=>{const b=e.target.closest('button')||e.target.closest('tr.pick');if(!b)return;
+  if(b.dataset.race!==undefined)go({race:+b.dataset.race});
+  else if(b.dataset.driver!==undefined)go({driver:b.dataset.driver,race:null,races:25});
+  else if(b.id==='back')history.back();
   else if(b.id==='more'){state.limit+=200;board()}
   else if(b.id==='moreraces'){state.races+=100;draw()}});
 draw();
