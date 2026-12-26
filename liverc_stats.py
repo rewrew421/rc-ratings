@@ -574,7 +574,7 @@ def write_report(db, path, note="", title="Driver ratings", hidden=(), public=Fa
     data = collect(db)
     if hidden:
         print(f"Hidden drivers: {hide_drivers(db, data, hidden)} found of {len(hidden)} listed")
-    payload = json.dumps({**data, "note": note, "title": title, "provisional": PROVISIONAL,
+    payload = json.dumps({**data, "note": note, "title": title, "live": public, "provisional": PROVISIONAL,
                           "start": float(settings(db)["start_rating"]),
                           "made": dt.datetime.now().strftime("%b %d, %Y at %H:%M")},
                          separators=(",", ":")).replace("<", "\\u003c")
@@ -590,6 +590,148 @@ def read_list(path):
         return []
     lines = (x.strip() for x in Path(path).read_text(encoding="utf-8-sig").splitlines())
     return [x for x in lines if x and not x.startswith("#")]
+
+
+def hidden_names():
+    return [x for x in os.environ.get("HIDDEN_DRIVERS", "").splitlines() if x.strip()]
+
+
+def published_live():
+    """The live.json now on the website, or {} if there is none."""
+    owner, _, repo = os.environ.get("GITHUB_REPOSITORY", "").partition("/")
+    if not repo:
+        return {}
+    try:
+        data = json.loads(Fetcher(0)(f"https://{owner}.github.io/{repo}/live.json?t={int(time.time())}"))
+        return data if isinstance(data, dict) else {}
+    except (Blocked, OSError, ValueError):
+        return {}
+
+
+def write_site(db, track, live):
+    Path("site").mkdir(exist_ok=True)
+    write_report(db, "site/index.html", title=track + " driver ratings", hidden=hidden_names(), public=True)
+    style = TEMPLATE[TEMPLATE.index("<style>"):TEMPLATE.index("</style>")]
+    page = LIVE_TEMPLATE.replace("/*STYLE*/", style.replace("<style>", "")).replace("TRACK", html.escape(track))
+    Path("site/live.html").write_text(page, encoding="utf-8")
+    Path("site/live.json").write_text(json.dumps(live, separators=(",", ":")), encoding="utf-8")
+
+
+# ------------------------------------------------- live strength of field
+
+def parse_lineup(text):
+    """Races on a LiveRC lineup page, in running order."""
+    races = []
+    for row in Page(text).rows:
+        cells = row["cells"]
+        m = re.match(r"(\d+)\s+(.*?)\s*Length:.*Status:\s*(.*)", cells[0])
+        if m:
+            races.append({"n": int(m[1]), "label": m[2], "done": m[3].lower().startswith("complete"), "names": []})
+        elif races and len(cells) > 1 and re.fullmatch(r"\d+", cells[0]):
+            name = re.sub(r"^\d+\s+(?=\S)", "", cells[1]).strip()
+            if name:
+                races[-1]["names"].append(name)
+    return races
+
+
+def event_dates(text):
+    """First and last day of the event shown on a results page."""
+    heading = " ".join(re.findall(r"<h5\b.*?</h5>", text, re.S | re.I)) or text
+    heading = " ".join(re.sub(r"<[^>]+>", " ", heading).split())
+    days = [parse_when(d) for d in re.findall(r"[A-Z][a-z]{2,8}\.? \d{1,2}, \d{4}", heading)]
+    days = [d for d in days if d]
+    return (min(days), max(days)) if days else ("", "")
+
+
+def read_live(fetch, host, saved_sheets):
+    """Today's event at a track, or None. Finished lineups are not fetched twice."""
+    text = fetch(f"https://{host}/results/")
+    first, last = event_dates(text)
+    now = dt.datetime.now()
+    day = (now - dt.timedelta(hours=4)).date().isoformat()      # racing can run past midnight
+    if not first or not first <= day <= last:
+        return None
+    sheets = {}
+    for link in Page(text).links:
+        sheet_id, name = link_id([link], "view_heat_sheet")
+        if sheet_id:
+            sheets[sheet_id] = name
+    races = []
+    for sheet_id in sorted(sheets):
+        lineup = saved_sheets.get(sheet_id)
+        if not lineup:
+            lineup = parse_lineup(fetch(f"https://{host}/results/?p=view_heat_sheet&id={sheet_id}"))
+            if lineup and all(x["done"] for x in lineup):
+                saved_sheets[sheet_id] = lineup
+        races += [{**x, "round": sheets[sheet_id]} for x in lineup]
+    title = html.unescape((re.search(r"<title[^>]*>(.*?)</title>", text, re.S | re.I) or ["", ""])[1]).split("::")
+    return {"day": day, "track": title[0].strip(), "event": title[1].strip() if len(title) > 2 else "", "races": races}
+
+
+def rate_lineups(db, live):
+    """Turn lineups into strength of field for the round being run."""
+    races = live.pop("races")
+    finished = [i for i, x in enumerate(races) if x["done"]]
+    now = finished[-1] + 1 if finished else 0       # the race after the last finished one
+    waiting = now >= len(races)
+    current_round = races[min(now, len(races) - 1)]["round"] if races else ""
+    start = float(settings(db)["start_rating"])
+    driver_of, class_of = aliases(db, "driver"), aliases(db, "class")
+    ratings = {(x["scope"], x["driver"]): x["rating"] for x in db.execute("SELECT * FROM ratings")}
+    hidden = {driver_of(make_key(n)) for n in hidden_names()}
+    out = []
+    for i, x in enumerate(races):
+        if x["round"] != current_round or not x["names"]:
+            continue
+        scope = class_of(make_key(split_label(x["label"])[0]))
+        keys = [driver_of(make_key(n)) for n in x["names"]]
+        drivers = [{"name": "Hidden driver", "rating": None} if k in hidden else
+                   {"name": n, "rating": round(ratings.get((OVERALL, k), start)), "new": (OVERALL, k) not in ratings}
+                   for k, n in zip(keys, x["names"])]
+        drivers.sort(key=lambda d: -(d["rating"] or 0))
+        out.append({"n": x["n"], "label": x["label"], "drivers": drivers,
+                    "state": "now" if i == now else "done" if i < now else "next",
+                    "sof": round(strength_of_field([ratings.get((OVERALL, k), start) for k in keys])),
+                    "class_sof": round(strength_of_field([ratings.get((scope, k), start) for k in keys]))})
+    return {**live, "round": current_round, "waiting": waiting, "races": out}
+
+
+def run_live(db_path, fetch, minutes):
+    """Used by the website on race days. Watches until something changes,
+    then writes the site and tells GitHub to publish it."""
+    def tell(**values):
+        print(values)
+        if os.environ.get("GITHUB_OUTPUT"):
+            with open(os.environ["GITHUB_OUTPUT"], "a") as f:
+                f.writelines(f"{k}={str(v).lower()}\n" for k, v in values.items())
+
+    if not Path(db_path).exists():
+        print("No saved results yet. Run 'Update ratings' first.")
+        return tell(changed=False, again=False)
+    db = open_db(db_path)
+    hosts = [track_host(t) for t in read_list("tracks.txt")]
+    old = published_live()
+    idle = time.time() - old.get("changed", 0)
+    stop, saved, live = time.monotonic() + minutes * 60, {h: {} for h in hosts}, None
+    while True:
+        try:
+            found = [x for x in (read_live(fetch, h, saved[h]) for h in hosts) if x and x["races"]]
+            if not found:
+                print("No race lineups for today.")
+                return tell(changed=False, again=False)
+            live = rate_lineups(db, found[0])
+            if any(old.get(k) != v for k, v in live.items()):
+                live["changed"] = int(time.time())
+                names = [x["name"] for x in db.execute("SELECT name FROM tracks ORDER BY rowid")]
+                write_site(db, " and ".join(names[:2]) or live["track"], live)
+                return tell(changed=True, again=True)
+        except (OSError, FormatError) as err:       # one bad page load should not end the day
+            print(f"Could not read LiveRC this time: {err}")
+        if idle > 90 * 60:
+            return tell(changed=False, again=False)     # racing looks over; the timer checks again later
+        if time.monotonic() > stop:
+            return tell(changed=False, again=True)
+        time.sleep(25)
 
 
 def build_site(db_path, fetch):
@@ -615,9 +757,7 @@ def build_site(db_path, fetch):
     if not db.execute("SELECT 1 FROM results").fetchone():
         sys.exit("No results were found, so the page was not changed.")
     recalculate(db)
-    Path("site").mkdir(exist_ok=True)
-    hidden = [x for x in os.environ.get("HIDDEN_DRIVERS", "").splitlines() if x.strip()]
-    write_report(db, "site/index.html", title=" and ".join(names[:2]) + " driver ratings", hidden=hidden, public=True)
+    write_site(db, " and ".join(names[:2]), published_live())
     db.close()
     print("Page built.")
 
@@ -688,7 +828,7 @@ function board(){
   document.getElementById('list').innerHTML=rows.length?`<ol class="board">${rows.slice(0,state.limit).map(s=>{const c=lastChange(s.driver);return `<li><button data-driver="${esc(s.driver)}"><span class="rank">${s.rank}</span><span><span class="name">${esc(s.name)}</span><br><span class="soft small">${s.mains} mains, ${s.wins} wins${s.rated<D.provisional?', provisional':''}</span></span><span class="rating">${s.rating}<span class="small ${tone(c)}">${signed(c)}</span></span></button></li>`}).join('')}</ol>${rows.length>state.limit?'<button class="more" id="more">Show more drivers</button>':''}`:'<p>No rated drivers match. Try a shorter name or another class.</p>';
 }
 function home(){
-  app.innerHTML=`<h1>${esc(D.title)}</h1><div class="soft small">${Object.keys(D.races).length} races, updated ${esc(D.made)}</div>${D.note?`<div class="note small">${esc(D.note)}</div>`:''}<div class="bar"><input id="q" type="search" placeholder="Find a driver" aria-label="Find a driver" value="${esc(state.query)}">${picker()}</div><div id="list"></div><p class="soft small">The small number is the change from each driver’s last rated race. Provisional means fewer than ${D.provisional} rated races.</p>`;
+  app.innerHTML=`<h1>${esc(D.title)}</h1><div class="soft small">${Object.keys(D.races).length} races, updated ${esc(D.made)}</div>${D.live?'<p><a href="live.html" style="color:var(--accent);font-weight:600">Live race strength of field</a></p>':''}${D.note?`<div class="note small">${esc(D.note)}</div>`:''}<div class="bar"><input id="q" type="search" placeholder="Find a driver" aria-label="Find a driver" value="${esc(state.query)}">${picker()}</div><div id="list"></div><p class="soft small">The small number is the change from each driver’s last rated race. Provisional means fewer than ${D.provisional} rated races.</p>`;
   board();
 }
 function chart(points){
@@ -720,6 +860,57 @@ app.addEventListener('click',e=>{const b=e.target.closest('button');if(!b)return
   else if(b.id==='more'){state.limit+=200;board()}
   else if(b.id==='moreraces'){state.races+=100;draw()}});
 draw();
+</script></body></html>
+"""
+
+
+LIVE_TEMPLATE = r"""<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex">
+<title>TRACK live strength of field</title>
+<style>/*STYLE*/
+a{color:var(--accent);font-weight:600}
+.now{background:var(--card);border:1px solid var(--line);border-top:4px solid var(--accent);border-radius:10px;padding:16px;margin-top:16px}
+.now h2{margin:2px 0 14px;font-size:1.35rem;line-height:1.2;text-wrap:balance}
+.tag{color:var(--accent);font-weight:700}
+.sof{font-size:4rem;font-weight:750;line-height:1;letter-spacing:-.04em}
+.now table{margin-top:14px;font-size:1rem}
+.now td:first-child{min-width:0;font-weight:600;overflow-wrap:anywhere}
+.now td{padding:8px 0}
+details summary{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:12px;align-items:center;padding:12px 14px;cursor:pointer;list-style:none}
+details summary::-webkit-details-marker{display:none}
+details table{margin:0 0 8px}details td{padding:5px 14px}details td:first-child{min-width:0}
+.board b{font-size:1.2rem}
+.over .name,.over b{color:var(--soft)}
+</style></head><body><main>
+<h1>Live strength of field</h1>
+<div class="soft small" id="sub">TRACK</div>
+<div id="app"><p>Loading…</p></div>
+<p class="soft small">Strength of field is the average driver rating in a race, weighted the way iRacing does it. New drivers count as 1350. A race moves to finished when LiveRC posts its result, so this page can run a few minutes behind the track. Only mains change ratings.</p>
+<p><a href="./">All driver ratings</a></p>
+</main>
+<script>
+const esc=s=>String(s??'').replace(/[&<>"']/g,c=>'&#'+c.charCodeAt(0)+';');
+const app=document.getElementById('app');let D=null,failed=false;const open=new Set();
+const people=r=>`<table><tbody>${r.drivers.map(d=>`<tr><td>${esc(d.name)}${d.new?' <span class="soft small">new</span>':''}</td><td>${d.rating??'–'}</td></tr>`).join('')}</tbody></table>`;
+function ago(t){const m=Math.max(0,Math.round((Date.now()/1000-t)/60));return m<1?'just now':m===1?'1 minute ago':m<60?m+' minutes ago':m<120?'over an hour ago':Math.floor(m/60)+' hours ago'}
+function draw(){
+  if(!D){app.innerHTML=failed?'<p>Could not load the race. Check your signal. This page keeps trying.</p>':'<p>Loading…</p>';return}
+  const old=!D.changed||Date.now()/1000-D.changed>4*3600;
+  if(old||!D.races||!D.races.length){app.innerHTML='<div class="now"><h2>No racing right now</h2><p class="soft">On race days, the current race shows up here by itself once lineups are posted on LiveRC.</p></div>';return}
+  document.getElementById('sub').textContent=[D.track,D.event,D.round].filter(Boolean).join(', ');
+  const now=D.races.find(r=>r.state==='now');
+  const row=r=>`<li class="${r.state==='done'?'over':''}"><details data-n="${r.n}"${open.has(String(r.n))?' open':''}><summary><span><span class="name">${r.n}. ${esc(r.label)}</span><br><span class="soft small">${r.drivers.length} drivers</span></span><b>${r.sof}</b></summary>${people(r)}</details></li>`;
+  const list=(t,s)=>{const x=D.races.filter(r=>r.state===s);return x.length?`<h2>${t}</h2><ol class="board">${x.map(row).join('')}</ol>`:''};
+  const quiet=Date.now()/1000-D.changed>40*60;
+  app.innerHTML=(now?`<div class="now"><div class="tag">Race ${now.n}, on track or up next</div><h2>${esc(now.label)}</h2><div class="sof">${now.sof}</div><div class="soft small">Strength of field, ${now.drivers.length} drivers. By class ratings: ${now.class_sof}</div>${people(now)}</div>`:`<div class="now"><h2>${esc(D.round)} finished</h2><p class="soft">If there is another round, it shows up here when the lineups are posted.</p></div>`)+`<p class="soft small">Last change ${ago(D.changed)}.${quiet&&now?' Racing may be on a break, or this page may be behind.':''}</p>`+list('Coming up','next')+list('Finished this round','done');
+}
+app.addEventListener('toggle',e=>{const n=e.target.dataset.n;if(n)e.target.open?open.add(n):open.delete(n)},true);
+let round='';
+async function load(){try{const r=await fetch('live.json?t='+Date.now(),{cache:'no-store'});if(!r.ok)throw 0;D=await r.json();failed=false;if(D.round!==round){round=D.round;open.clear()}}catch{failed=true}draw()}
+load();setInterval(()=>{if(!document.hidden)load()},30000);
+document.addEventListener('visibilitychange',()=>{if(!document.hidden)load()});
 </script></body></html>
 """
 
@@ -890,6 +1081,8 @@ def main(argv=None):
     c.add_argument("value", nargs="?")
     sub.add_parser("report", help="recalculate and rewrite the report")
     sub.add_parser("site", help="build site/index.html (used by the website)")
+    c = sub.add_parser("live", help="watch today's lineups (used by the website)")
+    c.add_argument("--minutes", type=float, default=15)
     sub.add_parser("export", help="write drivers.csv and results.csv")
     c = sub.add_parser("serve", help="show the report in a browser")
     c.add_argument("--lan", action="store_true", help="let other devices on your network open it")
@@ -910,6 +1103,8 @@ def main(argv=None):
 
     if a.cmd == "site":
         return build_site(a.db, Fetcher(1.5))
+    if a.cmd == "live":
+        return run_live(a.db, Fetcher(1.5), a.minutes)
 
     db = open_db(a.db)
 
