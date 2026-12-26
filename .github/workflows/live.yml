@@ -1,0 +1,75 @@
+name: Live strength of field
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "7,27,47 14-23,0-4 * * *"   # looks for racing from morning to about 11pm Central
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+  actions: write
+
+concurrency:
+  group: live
+  cancel-in-progress: false
+
+jobs:
+  live:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    env:
+      TZ: America/Chicago
+      PYTHONUNBUFFERED: "1"
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+
+      - name: Load saved results
+        uses: actions/cache/restore@v6
+        with:
+          path: liverc.db
+          key: results-none
+          restore-keys: results-
+
+      - name: Watch the lineups
+        id: watch
+        env:
+          HIDDEN_DRIVERS: ${{ secrets.HIDDEN_DRIVERS }}
+        run: python liverc_stats.py live
+
+      - uses: actions/configure-pages@v6
+        if: steps.watch.outputs.changed == 'true'
+
+      - uses: actions/upload-pages-artifact@v5
+        if: steps.watch.outputs.changed == 'true'
+        with:
+          path: site
+
+      - name: Publish
+        id: deploy
+        if: steps.watch.outputs.changed == 'true'
+        uses: actions/deploy-pages@v5
+
+      - name: Keep watching while racing is on
+        if: always() && steps.watch.outputs.again == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          waiting=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/live.yml/runs?status=pending" --jq .total_count)
+          if [ "$waiting" = "0" ]; then
+            gh workflow run live.yml --repo "$GITHUB_REPOSITORY" --ref "$GITHUB_REF_NAME"
+          fi
+
+      - name: Keep the timer switched on
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api -X PUT "repos/$GITHUB_REPOSITORY/actions/workflows/live.yml/enable"
