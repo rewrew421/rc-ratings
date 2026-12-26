@@ -1,0 +1,68 @@
+name: Update ratings
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "23 10 * * *"   # every morning, about 4:23 or 5:23 Central
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+  actions: write
+
+concurrency:
+  group: ratings
+  cancel-in-progress: false
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    env:
+      TZ: America/Chicago
+      PYTHONUNBUFFERED: "1"
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+
+      - name: Load saved results
+        uses: actions/cache/restore@v6
+        with:
+          path: liverc.db
+          key: results-${{ github.run_id }}
+          restore-keys: results-
+
+      - name: Get new results and build the page
+        env:
+          HIDDEN_DRIVERS: ${{ secrets.HIDDEN_DRIVERS }}
+        run: python liverc_stats.py site
+
+      - name: Save results for next time
+        if: always() && hashFiles('liverc.db') != ''
+        uses: actions/cache/save@v6
+        with:
+          path: liverc.db
+          key: results-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - uses: actions/configure-pages@v6
+
+      - uses: actions/upload-pages-artifact@v5
+        with:
+          path: site
+
+      - name: Publish
+        id: deploy
+        uses: actions/deploy-pages@v5
+
+      - name: Keep the daily schedule switched on
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api -X PUT "repos/$GITHUB_REPOSITORY/actions/workflows/update.yml/enable"
