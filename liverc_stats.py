@@ -437,11 +437,21 @@ def sync_track(db, fetch, host, since, heats, log=print):
         log(f"  {event['date']}  {event['name']}: {len(pages)} race(s)")
 
 
+def rated_field(entries, conf):
+    """Drivers who count in a race, {driver: started}, or None if it is not rated.
+    entries is [(driver, started)] in finishing order with no-shows last."""
+    field = {}
+    for driver, started in entries:
+        if started or conf["dns_penalty"] == "on":
+            field.setdefault(driver, started)
+    return field if sum(field.values()) >= max(2, int(conf["min_starters"])) else None
+
+
 def recalculate(db):
     """Rebuild every rating from the first race on, so late or corrected
     results always land in the right order."""
     conf = settings(db)
-    start, minimum = float(conf["start_rating"]), int(conf["min_starters"])
+    start = float(conf["start_rating"])
     driver_of, class_of = aliases(db, "driver"), aliases(db, "class")
     current, peak, count, history = {}, {}, {}, []
     by_race = {}
@@ -450,11 +460,8 @@ def recalculate(db):
     for race in db.execute("SELECT * FROM races ORDER BY completed, id").fetchall():
         if not race["main"] and conf["rate_heats"] != "on":
             continue
-        field = {}
-        for driver, started in by_race.get(race["id"], []):
-            if started or conf["dns_penalty"] == "on":
-                field.setdefault(driver, started)
-        if sum(field.values()) < max(2, minimum):
+        field = rated_field(by_race.get(race["id"], []), conf)
+        if not field:
             continue
         drivers, started = list(field), list(field.values())
         for scope in (OVERALL, class_of(race["class_key"])):
@@ -626,7 +633,8 @@ def parse_lineup(text):
         cells = row["cells"]
         m = re.match(r"(\d+)\s+(.*?)\s*Length:.*Status:\s*(.*)", cells[0])
         if m:
-            races.append({"n": int(m[1]), "label": m[2], "done": m[3].lower().startswith("complete"), "names": []})
+            races.append({"n": int(m[1]), "label": m[2], "done": m[3].lower().startswith("complete"),
+                          "id": link_id(row["links"], "view_race_result")[0], "names": []})
         elif races and len(cells) > 1 and re.fullmatch(r"\d+", cells[0]):
             name = re.sub(r"^\d+\s+(?=\S)", "", cells[1]).strip()
             if name:
@@ -643,8 +651,8 @@ def event_dates(text):
     return (min(days), max(days)) if days else ("", "")
 
 
-def read_live(fetch, host, saved_sheets):
-    """Today's event at a track, or None. Finished lineups are not fetched twice."""
+def read_live(fetch, host, saved_sheets, saved_results):
+    """Today's event at a track, or None. Finished pages are not fetched twice."""
     text = fetch(f"https://{host}/results/")
     first, last = event_dates(text)
     now = dt.datetime.now()
@@ -664,37 +672,92 @@ def read_live(fetch, host, saved_sheets):
             if lineup and all(x["done"] for x in lineup):
                 saved_sheets[sheet_id] = lineup
         races += [{**x, "round": sheets[sheet_id]} for x in lineup]
+    completed = {x["id"]: x["completed"] for x in parse_event(text)}
+    finished = [i for i, x in enumerate(races) if x["done"]]
+    for i, x in enumerate(races):       # results of mains, this round, and the last race run
+        x["completed"], x["result"] = completed.get(x["id"], ""), None
+        if not x["done"] or not x["id"]:
+            continue
+        if is_main(x["round"], x["label"]) or x["round"] == races[-1]["round"] or i == finished[-1]:
+            if x["id"] not in saved_results:
+                try:
+                    page = parse_race(fetch(f"https://{host}/results/?p=view_race_result&id={x['id']}"))
+                except (FormatError, urllib.error.HTTPError) as err:
+                    print(f"Result {x['id']} is not ready: {err}")
+                    continue
+                if not page["results"]:
+                    continue
+                saved_results[x["id"]] = page["results"]
+            x["result"] = saved_results[x["id"]]
     title = html.unescape((re.search(r"<title[^>]*>(.*?)</title>", text, re.S | re.I) or ["", ""])[1]).split("::")
     return {"day": day, "track": title[0].strip(), "event": title[1].strip() if len(title) > 2 else "", "races": races}
 
 
 def rate_lineups(db, live):
-    """Turn lineups into strength of field for the round being run."""
+    """Strength of field for the round being run, plus results and rating
+    changes for finished races. Uses the same steps as recalculate()."""
     races = live.pop("races")
     finished = [i for i, x in enumerate(races) if x["done"]]
     now = finished[-1] + 1 if finished else 0       # the race after the last finished one
     waiting = now >= len(races)
     current_round = races[min(now, len(races) - 1)]["round"] if races else ""
-    start = float(settings(db)["start_rating"])
+    conf = settings(db)
+    start = float(conf["start_rating"])
     driver_of, class_of = aliases(db, "driver"), aliases(db, "class")
     ratings = {(x["scope"], x["driver"]): x["rating"] for x in db.execute("SELECT * FROM ratings")}
     hidden = {driver_of(make_key(n)) for n in hidden_names()}
-    out = []
-    for i, x in enumerate(races):
-        if x["round"] != current_round or not x["names"]:
+    for x in races:
+        x["scope"] = class_of(make_key(split_label(x["label"])[0]))
+        x["moves"] = {}         # {(scope, driver): (before, after)}
+    for x in sorted((x for x in races if x["result"]), key=lambda x: (x["completed"] or "9", x["id"])):
+        if not is_main(x["round"], x["label"]) and conf["rate_heats"] != "on":
             continue
-        scope = class_of(make_key(split_label(x["label"])[0]))
-        keys = [driver_of(make_key(n)) for n in x["names"]]
-        drivers = [{"name": "Hidden driver", "rating": None} if k in hidden else
-                   {"name": n, "rating": round(ratings.get((scope, k), start)), "new": (scope, k) not in ratings,
-                    "overall": round(ratings.get((OVERALL, k), start))}
-                   for k, n in zip(keys, x["names"])]
-        drivers.sort(key=lambda d: -(d["rating"] or 0))
-        out.append({"n": x["n"], "label": x["label"], "drivers": drivers,
-                    "state": "now" if i == now else "done" if i < now else "next",
-                    "sof": round(strength_of_field([ratings.get((scope, k), start) for k in keys])),
-                    "all_sof": round(strength_of_field([ratings.get((OVERALL, k), start) for k in keys]))})
-    return {**live, "round": current_round, "waiting": waiting, "races": out}
+        order = sorted(x["result"], key=lambda y: (y["laps"] == 0, y["pos"]))
+        field = rated_field([(driver_of(make_key(y["name"])), y["laps"] > 0) for y in order], conf)
+        if not field:
+            continue
+        saved = db.execute("SELECT * FROM rating_history WHERE race_id = ?", (x["id"],)).fetchall()
+        if saved:               # the ratings already include this race
+            x["moves"] = {(h["scope"], h["driver"]): (h["before"], h["after"]) for h in saved}
+            continue
+        for scope in (OVERALL, x["scope"]):
+            before = [ratings.get((scope, d), start) for d in field]
+            for d, old, change in zip(field, before, rating_changes(before, list(field.values()))):
+                ratings[scope, d] = max(FLOOR, old + change)
+                x["moves"][scope, d] = (old, ratings[scope, d])
+
+    def describe(i):
+        x = races[i]
+        rows = [(driver_of(make_key(y["name"])), y["name"], y) for y in x["result"]] if x["result"] else \
+               [(driver_of(make_key(n)), n, None) for n in x["names"]]
+        drivers = []
+        for k, name, y in rows:
+            d = {"name": "Hidden driver", "rating": None} if k in hidden else {"name": name}
+            if y:
+                d.update(pos=y["pos"] if y["laps"] else None, result=y["result"] if y["laps"] else "Did not start")
+            if k not in hidden:
+                for scope, value, change in ((x["scope"], "rating", "change"), (OVERALL, "overall", "overall_change")):
+                    move = x["moves"].get((scope, k))
+                    d[value] = round(move[1] if move else ratings.get((scope, k), start))
+                    if move:
+                        d[change] = round(move[1]) - round(move[0])
+                d["new"] = not y and (x["scope"], k) not in ratings
+            drivers.append(d)
+        if not x["result"]:
+            drivers.sort(key=lambda d: -(d["rating"] or 0))
+        def sof(scope):
+            values = [b for (s, _), (b, _) in x["moves"].items() if s == scope]
+            return round(strength_of_field(values or [ratings.get((scope, k), start) for k, _, _ in rows]))
+        return {"n": x["n"], "label": x["label"], "round": x["round"], "drivers": drivers,
+                "state": "now" if i == now else "done" if i < now else "next",
+                "results": bool(x["result"]), "rated": bool(x["moves"]),
+                "sof": sof(x["scope"]), "all_sof": sof(OVERALL)}
+
+    shown = [i for i, x in enumerate(races) if x["names"] or x["result"]]
+    done = [i for i in finished if i in shown]
+    return {**live, "round": current_round, "waiting": waiting,
+            "last": describe(done[-1]) if done else None,
+            "races": [describe(i) for i in shown if races[i]["round"] == current_round]}
 
 
 def run_live(db_path, fetch, minutes):
@@ -713,10 +776,10 @@ def run_live(db_path, fetch, minutes):
     hosts = [track_host(t) for t in read_list("tracks.txt")]
     old = published_live()
     idle = time.time() - old.get("changed", 0)
-    stop, saved, live = time.monotonic() + minutes * 60, {h: {} for h in hosts}, None
+    stop, saved, live = time.monotonic() + minutes * 60, {h: ({}, {}) for h in hosts}, None
     while True:
         try:
-            found = [x for x in (read_live(fetch, h, saved[h]) for h in hosts) if x and x["races"]]
+            found = [x for x in (read_live(fetch, h, *saved[h]) for h in hosts) if x and x["races"]]
             if not found:
                 print("No race lineups for today.")
                 return tell(changed=False, again=False)
@@ -886,19 +949,29 @@ a{color:var(--accent);font-weight:600}
 details summary{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:12px;align-items:center;padding:12px 14px;cursor:pointer;list-style:none}
 details summary::-webkit-details-marker{display:none}
 details table{margin:0 0 8px}details td,details th{padding:5px 14px}details td:first-child,details th:first-child{min-width:0;overflow-wrap:anywhere}
-.board b{font-size:1.2rem}
-.over .name,.over b{color:var(--soft)}
+.board summary b{font-size:1.2rem}
+.last{background:var(--card);border:1px solid var(--line);border-radius:10px;overflow:hidden}
+.lasthead{display:flex;justify-content:space-between;gap:12px;align-items:center;padding:12px 14px}.lasthead b{font-size:1.2rem;color:var(--ink);margin-left:4px}
+.res td,.res th{padding:7px 14px 7px 0;vertical-align:top}.res th:first-child{padding-left:14px;min-width:0}
+.res td:first-child{display:flex;gap:10px;min-width:0;font-weight:600;overflow-wrap:anywhere;padding-left:14px}.res td:first-child .small{font-weight:400}
+.pos{min-width:1.3em;text-align:right;font-weight:700}
+.chg{display:block;font-weight:700;font-size:.92rem}
+.why{padding:0 14px;margin:4px 0 12px}
+.over .name,.over summary b{color:var(--soft)}
 </style></head><body><main>
 <h1>Live strength of field</h1>
 <div class="soft small" id="sub">TRACK</div>
 <div id="app"><p>Loading…</p></div>
-<p class="soft small">Class is the rating in that race’s car class. Overall covers every class the driver races. The big strength of field numbers use class ratings. Strength of field is the average rating of the drivers in a race, weighted the way iRacing does it. Drivers new to a class count as 1350. A race moves to finished when LiveRC posts its result, so this page can run a few minutes behind the track. Only mains change ratings.</p>
+<p class="soft small">Class is the rating in that race’s car class. Overall covers every class the driver races. The big strength of field numbers use class ratings. Strength of field is the average rating of the drivers in a race, weighted the way iRacing does it. Drivers new to a class count as 1350. A race moves to finished when LiveRC posts its result, so this page can run a few minutes behind the track. The + or − is what a driver gained or lost in that race. Only mains change ratings. Ratings here move after each main. The driver ratings page catches up the next morning.</p>
 <p><a href="./">All driver ratings</a></p>
 </main>
 <script>
 const esc=s=>String(s??'').replace(/[&<>"']/g,c=>'&#'+c.charCodeAt(0)+';');
 const app=document.getElementById('app');let D=null,failed=false;const open=new Set();
 const people=r=>`<table><thead><tr><th>Driver</th><th>Class</th><th>Overall</th></tr></thead><tbody>${r.drivers.map(d=>`<tr><td>${esc(d.name)}${d.new?' <span class="soft small">new to class</span>':''}</td><td>${d.rating??'–'}</td><td class="soft">${d.overall??'–'}</td></tr>`).join('')}</tbody></table>`;
+const move=c=>c===undefined||c===null?'':` <span class="chg ${c>0?'up':c<0?'down':'soft'}">${c>0?'+'+c:c<0?'−'+-c:'0'}</span>`;
+const results=r=>`<table class="res"><thead><tr><th>Finish</th><th>Class</th><th>Overall</th></tr></thead><tbody>${r.drivers.map(d=>`<tr><td><span class="pos">${d.pos??'–'}</span><span>${esc(d.name)}<br><span class="soft small">${esc(d.result)}</span></span></td><td><b>${d.rating??'–'}</b>${move(d.change)}</td><td>${d.overall??'–'}${move(d.overall_change)}</td></tr>`).join('')}</tbody></table>${r.rated?'':`<p class="soft small why">${/main/i.test(r.round+r.label)?'Not enough starters to change ratings.':'This was not a main, so ratings did not change.'}</p>`}`;
+const body=r=>r.results?results(r):people(r);
 function ago(t){const m=Math.max(0,Math.round((Date.now()/1000-t)/60));return m<1?'just now':m===1?'1 minute ago':m<60?m+' minutes ago':m<120?'over an hour ago':Math.floor(m/60)+' hours ago'}
 function draw(){
   if(!D){app.innerHTML=failed?'<p>Could not load the race. Check your signal. This page keeps trying.</p>':'<p>Loading…</p>';return}
@@ -906,10 +979,12 @@ function draw(){
   if(old||!D.races||!D.races.length){app.innerHTML='<div class="now"><h2>No racing right now</h2><p class="soft">On race days, the current race shows up here by itself once lineups are posted on LiveRC.</p></div>';return}
   document.getElementById('sub').textContent=[D.track,D.event,D.round].filter(Boolean).join(', ');
   const now=D.races.find(r=>r.state==='now');
-  const row=r=>`<li class="${r.state==='done'?'over':''}"><details data-n="${r.n}"${open.has(String(r.n))?' open':''}><summary><span><span class="name">${r.n}. ${esc(r.label)}</span><br><span class="soft small">${r.drivers.length} drivers</span></span><b>${r.sof}</b></summary>${people(r)}</details></li>`;
-  const list=(t,s)=>{const x=D.races.filter(r=>r.state===s);return x.length?`<h2>${t}</h2><ol class="board">${x.map(row).join('')}</ol>`:''};
+  const row=r=>`<li class="${r.state==='done'?'over':''}"><details data-n="${r.n}"${open.has(String(r.n))?' open':''}><summary><span><span class="name">${r.n}. ${esc(r.label)}</span><br><span class="soft small">${r.drivers.length} drivers</span></span><b>${r.sof}</b></summary>${body(r)}</details></li>`;
+  const L=D.last,isLast=r=>L&&r.n===L.n&&r.round===L.round;
+  const lastCard=L?`<h2>Latest result</h2><div class="last"><div class="lasthead"><span><span class="name">${L.n}. ${esc(L.label)}</span><br><span class="soft small">${esc(L.round)}</span></span><span class="soft small">Field <b>${L.sof}</b></span></div>${body(L)}</div>`:'';
+  const list=(t,s)=>{const x=D.races.filter(r=>r.state===s&&!isLast(r));return x.length?`<h2>${t}</h2><ol class="board">${x.map(row).join('')}</ol>`:''};
   const quiet=Date.now()/1000-D.changed>40*60;
-  app.innerHTML=(now?`<div class="now"><div class="tag">Race ${now.n}, on track or up next</div><h2>${esc(now.label)}</h2><div class="sof">${now.sof}</div><div class="soft small">Strength of field, ${now.drivers.length} drivers. Using overall ratings: ${now.all_sof??'–'}</div>${people(now)}</div>`:`<div class="now"><h2>${esc(D.round)} finished</h2><p class="soft">If there is another round, it shows up here when the lineups are posted.</p></div>`)+`<p class="soft small">Last change ${ago(D.changed)}.${quiet&&now?' Racing may be on a break, or this page may be behind.':''}</p>`+list('Coming up','next')+list('Finished this round','done');
+  app.innerHTML=(now?`<div class="now"><div class="tag">Race ${now.n}, on track or up next</div><h2>${esc(now.label)}</h2><div class="sof">${now.sof}</div><div class="soft small">Strength of field, ${now.drivers.length} drivers. Using overall ratings: ${now.all_sof??'–'}</div>${people(now)}</div>`:`<div class="now"><h2>${esc(D.round)} finished</h2><p class="soft">If there is another round, it shows up here when the lineups are posted.</p></div>`)+`<p class="soft small">Last change ${ago(D.changed)}.${quiet&&now?' Racing may be on a break, or this page may be behind.':''}</p>`+lastCard+list('Coming up','next')+list('Earlier this round','done');
 }
 app.addEventListener('toggle',e=>{const n=e.target.dataset.n;if(n)e.target.open?open.add(n):open.delete(n)},true);
 let round='';
