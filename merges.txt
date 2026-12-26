@@ -1,3 +1,6 @@
 # One driver under two names? Add a line like this, without the #:
 # NICKNAME = REAL NAME
 # Anyone can read this file, so don't list a hidden driver here.
+JON STRAIN = JOHN STRAIN
+MICHAEL STANLEY = MICHAEL STANELY
+LISA W = LISA
