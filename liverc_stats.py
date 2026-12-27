@@ -388,6 +388,91 @@ def aliases(db, kind):
     return resolve
 
 
+def class_resolver(db):
+    """(track host, class key) to the class it counts as. A rename can apply
+    to one track ('host|KEY') or everywhere ('KEY')."""
+    table = {x["key"]: x["target"] for x in db.execute("SELECT * FROM aliases WHERE kind = 'class'")}
+
+    def resolve(host, key):
+        seen = set()
+        while key not in seen:
+            seen.add(key)
+            key = table.get(f"{host}|{key}") or table.get(key) or key
+        return key
+    return resolve
+
+
+def load_names(db):
+    """Read merges.txt (drivers) and classes.txt (classes at each track)."""
+    rows = []
+    for line in read_list("merges.txt"):
+        old, equals, keep = line.partition("=")
+        old, keep = make_key(old), make_key(keep)
+        if equals and old and keep and old != keep:
+            rows.append(("driver", old, keep))
+    host = None
+    for line in read_list("classes.txt"):
+        section = re.fullmatch(r"\[(.+)\]", line)
+        word, _, rest = line.partition(":")
+        word, rest = word.strip().upper(), rest.strip()
+        if section:
+            host = track_host(section[1])
+        elif word == "MINIMUM DAYS" and rest.isdigit():
+            rows.append(("days", "minimum", rest))
+        elif host and word in ("HIDE", "SHOW") and rest:
+            rows.append(("display", f"{host}|{make_key(rest)}", word.lower()))
+        elif host and word == "RENAME" and "=" in rest:
+            old, new = (x.strip() for x in rest.split("=", 1))
+            if old and new:
+                rows.append(("name", make_key(new), new))
+                if make_key(old) != make_key(new):
+                    rows.append(("class", f"{host}|{make_key(old)}", make_key(new)))
+        else:
+            print(f"::warning::classes.txt has a line I could not read: {line}")
+    with db:
+        db.execute("DELETE FROM aliases")
+        db.executemany("INSERT OR REPLACE INTO aliases VALUES (?,?,?)", rows)
+
+
+def class_setup(db):
+    """Classes run at each track, as LiveRC names them, with the current settings."""
+    saved = {(x["kind"], x["key"]): x["target"] for x in db.execute("SELECT * FROM aliases")}
+    tracks = {}
+    for x in db.execute("""SELECT e.host, COALESCE(t.name, e.host) AS track, a.class_key, a.class, e.date,
+                           COUNT(*) AS mains FROM races a JOIN events e ON e.id = a.event_id
+                           LEFT JOIN tracks t ON t.host = e.host WHERE a.main IS NOT NULL
+                           GROUP BY e.host, a.class_key, e.date ORDER BY e.host, e.date"""):
+        track = tracks.setdefault(x["host"], {"host": x["host"], "name": x["track"], "classes": {}})
+        c = track["classes"].setdefault(x["class_key"], {"key": x["class_key"], "mains": 0, "days": []})
+        c["name"] = x["class"]
+        c["mains"] += x["mains"]
+        c["days"].append(x["date"])
+        c["display"] = saved.get(("display", f"{x['host']}|{x['class_key']}"), "auto")
+        c["into"] = saved.get(("class", f"{x['host']}|{x['class_key']}"), "")
+    names = {k: v for (kind, k), v in saved.items() if kind == "name"}
+    return {"minimum": int(saved.get(("days", "minimum"), 2)), "names": names,
+            "tracks": [{**t, "classes": sorted(t["classes"].values(), key=lambda c: (-len(c["days"]), c["name"]))}
+                       for t in tracks.values()]}
+
+
+def shown_classes(db):
+    """{host: [class keys to display]}, after renames. Hidden classes keep
+    their races and still count toward overall ratings."""
+    setup, class_of, shown = class_setup(db), class_resolver(db), {}
+    for track in setup["tracks"]:
+        days, choice = {}, {}
+        for c in track["classes"]:
+            key = class_of(track["host"], c["key"])
+            days.setdefault(key, set()).update(c["days"])
+        for x in db.execute("SELECT key, target FROM aliases WHERE kind = 'display'"):
+            host, _, key = x["key"].partition("|")
+            if host == track["host"]:
+                choice[key] = x["target"]
+        shown[track["host"]] = [k for k, d in days.items()
+                                if choice.get(k, "show" if len(d) >= setup["minimum"] else "hide") == "show"]
+    return shown
+
+
 def save_race(db, event_id, race, page):
     label = page["label"] or race["label"]
     round_name = page["round"] or race["round"]
@@ -463,7 +548,7 @@ def recalculate(db):
     results always land in the right order."""
     conf = settings(db)
     start = float(conf["start_rating"])
-    driver_of, class_of = aliases(db, "driver"), aliases(db, "class")
+    driver_of, class_of = aliases(db, "driver"), class_resolver(db)
     scopes = rating_scopes(db)
     current, peak, count, history = {}, {}, {}, []
     by_race = {}
@@ -477,7 +562,7 @@ def recalculate(db):
         if not field:
             continue
         drivers, started = list(field), list(field.values())
-        for scope in scopes(race["host"], class_of(race["class_key"])):
+        for scope in scopes(race["host"], class_of(race["host"], race["class_key"])):
             before = [current.get((scope, d), start) for d in drivers]
             sof = strength_of_field(before)
             for d, old, change in zip(drivers, before, rating_changes(before, started)):
@@ -498,7 +583,7 @@ def recalculate(db):
 
 def collect(db):
     """Everything the report, terminal and CSV output need."""
-    driver_of, class_of = aliases(db, "driver"), aliases(db, "class")
+    driver_of, class_of = aliases(db, "driver"), class_resolver(db)
     ratings = {(r["scope"], r["driver"]): r for r in db.execute("SELECT * FROM ratings")}
     history = {(r["scope"], r["race_id"], r["driver"]): r for r in db.execute("SELECT * FROM rating_history")}
     names, class_names, races, lines, stats = {}, {}, {}, [], {}
@@ -508,7 +593,7 @@ def collect(db):
                    COALESCE(t.name, e.host) AS track
             FROM results r JOIN races a ON a.id = r.race_id JOIN events e ON e.id = a.event_id
             LEFT JOIN tracks t ON t.host = e.host ORDER BY a.completed, a.id, r.pos"""):
-        driver, cls = driver_of(r["name_key"]), class_of(r["class_key"])
+        driver, cls = driver_of(r["name_key"]), class_of(r["host"], r["class_key"])
         if r["name_key"] == driver or driver not in names:
             names[driver] = r["name"]
         if r["class_key"] == cls or cls not in class_names:
@@ -553,6 +638,9 @@ def collect(db):
             if r["qual"]:
                 s["_gain"] += r["qual"] - r["pos"]
                 s["_gained"] += 1
+    for x in db.execute("SELECT key, target FROM aliases WHERE kind = 'name'"):
+        if x["key"] in class_names:
+            class_names[x["key"]] = x["target"]
     table = []
     for (scope, driver), s in stats.items():
         rated = ratings.get((scope, driver))
@@ -567,7 +655,7 @@ def collect(db):
             "avg_gain": round(s["_gain"] / s["_gained"], 2) if s["_gained"] else None,
             "consistency": round(s["_cons"] / s["_consn"], 1) if s["_consn"] else None})
     table.sort(key=lambda d: (-(d["rating"] or 0), d["name"]))
-    return {"stats": table, "classes": class_names, "races": races, "lines": lines, "tracks": hosts}
+    return {"stats": table, "classes": class_names, "races": races, "lines": lines, "tracks": hosts, "shown": shown_classes(db)}
 
 
 def find_scope(data, text):
@@ -642,12 +730,14 @@ def track_names(db, hosts):
 
 def write_site(db, hosts, live):
     Path("site").mkdir(exist_ok=True)
-    names = [x["name"] for x in track_names(db, hosts)]
-    track = " and ".join(names) if len(names) < 3 else "RC"
-    write_report(db, "site/index.html", title="RC driver ratings for " + track, hidden=hidden_names(), public=True)
+    write_report(db, "site/index.html", hidden=hidden_names(), public=True)
     style = TEMPLATE[TEMPLATE.index("<style>"):TEMPLATE.index("</style>")]
-    page = LIVE_TEMPLATE.replace("/*STYLE*/", style.replace("<style>", "")).replace("TRACK", html.escape(track)).replace("BRAND", html.escape(BRAND))
+    page = LIVE_TEMPLATE.replace("/*STYLE*/", style.replace("<style>", "")).replace("BRAND", html.escape(BRAND))
     Path("site/live.html").write_text(page, encoding="utf-8")
+    setup = json.dumps({**class_setup(db), "repo": os.environ.get("GITHUB_REPOSITORY", "")},
+                       separators=(",", ":")).replace("<", "\\u003c")
+    page = CLASS_TEMPLATE.replace("/*STYLE*/", style.replace("<style>", "")).replace("BRAND", html.escape(BRAND))
+    Path("site/classes.html").write_text(page.replace("/*DATA*/null", setup), encoding="utf-8")
     Path("site/live.json").write_text(json.dumps(live, separators=(",", ":")), encoding="utf-8")
 
 
@@ -726,13 +816,13 @@ def rate_lineups(db, events):
     every = [x for event in events for x in event["races"]]
     conf = settings(db)
     start = float(conf["start_rating"])
-    driver_of, class_of = aliases(db, "driver"), aliases(db, "class")
+    driver_of, class_of = aliases(db, "driver"), class_resolver(db)
     ratings = {(x["scope"], x["driver"]): x["rating"] for x in db.execute("SELECT * FROM ratings")}
     hidden = {driver_of(make_key(n)) for n in hidden_names()}
     scopes = rating_scopes(db)
     for event in events:
         for x in event["races"]:
-            x["scopes"] = scopes(event["host"], class_of(make_key(split_label(x["label"])[0])))
+            x["scopes"] = scopes(event["host"], class_of(event["host"], make_key(split_label(x["label"])[0])))
             x["overall"], x["class"] = x["scopes"][-2:]     # this track's own ratings if there are several
     for x in every:
         x["moves"] = {}         # {(scope, driver): (before, after)}
@@ -811,6 +901,7 @@ def run_live(db_path, fetch, minutes):
     idle = time.time() - max([x["changed"] for x in old.values()], default=0)
     stop, saved = time.monotonic() + minutes * 60, {h: ({}, {}) for h in hosts}
     names = track_names(db, hosts)
+    load_names(db)
     recalculate(db)
     while True:
         events, failed = [], []
@@ -865,13 +956,7 @@ def build_site(db_path, fetch):
             print(f"::warning::{host} was not updated: {err}")
     if failed == len(hosts):
         sys.exit("No track could be updated, so the page was not changed.")
-    with db:
-        db.execute("DELETE FROM aliases")
-        for line in read_list("merges.txt"):
-            old, equals, keep = line.partition("=")
-            old, keep = make_key(old), make_key(keep)
-            if equals and old and keep and old != keep:
-                db.execute("INSERT OR REPLACE INTO aliases VALUES ('driver',?,?)", (old, keep))
+    load_names(db)
     if not db.execute("SELECT 1 FROM results").fetchone():
         sys.exit("No results were found, so the page was not changed.")
     recalculate(db)
@@ -956,10 +1041,11 @@ const moved=q=>q?`<b>${q[1]}</b><span class="chg ${tone(q[1]-q[0])}">${signed(q[
 const linesFor=d=>byDriver.get(d).filter(l=>(!state.scope||D.races[l.race].cls===state.scope)&&(!state.track||D.races[l.race].host===state.track));
 const ratingOf=l=>state.track?(state.scope?l.tcls:l.tall):(state.scope?l.cls:l.all);
 const tracks=Object.entries(D.tracks).sort((a,b)=>a[1].localeCompare(b[1]));
-const classesAt={};for(const r of Object.values(D.races))(classesAt[r.host]??=new Set()).add(r.cls);
+const classesAt={};for(const r of Object.values(D.races))classesAt[r.host]??=new Set(D.shown[r.host]||[]);
+const visible=k=>state.track?classesAt[state.track].has(k):Object.values(classesAt).some(s=>s.has(k));
 const only=()=>state.track?`Ratings count only races at ${esc(D.tracks[state.track])}.`:'Ratings count every track.';
 function lastChange(d){const l=linesFor(d).filter(ratingOf).at(-1);return l?ratingOf(l)[1]-ratingOf(l)[0]:0}
-function picker(){return (tracks.length>1?`<select id="attrack" aria-label="Track"><option value="">All tracks</option>${tracks.map(([h,n])=>`<option value="${esc(h)}"${h===state.track?' selected':''}>${esc(n)}</option>`).join('')}</select>`:'')+`<select id="scope" aria-label="Class"><option value="">All classes</option>${classes.filter(([k])=>!state.track||classesAt[state.track].has(k)).map(([k,n])=>`<option value="${esc(k)}"${k===state.scope?' selected':''}>${esc(n)}</option>`).join('')}</select>`}
+function picker(){return (tracks.length>1?`<select id="attrack" aria-label="Track"><option value="">All tracks</option>${tracks.map(([h,n])=>`<option value="${esc(h)}"${h===state.track?' selected':''}>${esc(n)}</option>`).join('')}</select>`:'')+`<select id="scope" aria-label="Class"><option value="">All classes</option>${classes.filter(([k])=>visible(k)).map(([k,n])=>`<option value="${esc(k)}"${k===state.scope?' selected':''}>${esc(n)}</option>`).join('')}</select>`}
 function board(){
   const all=D.stats.filter(s=>s.scope===keyFor(state.scope)&&s.rating!==null);
   const rows=all.map((s,i)=>({...s,rank:i+1})).filter(s=>s.name.toLowerCase().includes(state.query.toLowerCase()));
@@ -987,7 +1073,7 @@ function profile(){
   const points=rated.map(l=>{const r=D.races[l.race],q=ratingOf(l);return{y:q[1],d:r.date,t:`${r.date}: ${q[1]} (${signed(q[1]-q[0])}), ${r.label}`}});
   const tiles=[['Mains',s.mains],['Main wins',s.wins],['A-main wins',s.awins],['A-main podiums',s.podiums],['A-main TQs',s.tqs],['Avg finish',val(s.avg_finish)],['Avg places gained',val(s.avg_gain)],['Consistency',val(s.consistency,'%')],['Peak DIR',val(s.peak)],['Laps',s.laps.toLocaleString()],['Events',s.events],['No-shows',s.dns]];
   const lead=state.track?`@${state.track}|`:'';
-  const mine=D.stats.filter(x=>x.driver===state.driver&&x.rating!==null&&(lead?x.scope.startsWith(lead):x.scope[0]!=='@')).map(x=>({...x,scope:x.scope.slice(lead.length)})).sort((a,b)=>(a.scope!=='')-(b.scope!=='')||b.rated-a.rated);
+  const mine=D.stats.filter(x=>x.driver===state.driver&&x.rating!==null&&(lead?x.scope.startsWith(lead):x.scope[0]!=='@')).map(x=>({...x,scope:x.scope.slice(lead.length)})).filter(x=>!x.scope||visible(x.scope)).sort((a,b)=>(a.scope!=='')-(b.scope!=='')||b.rated-a.rated);
   const byClass=mine.length?`<h2>Overall and class DIR</h2><div class="wrap"><table class="fit"><thead><tr><th>Class</th><th>DIR</th><th>Peak</th><th>Rated races</th></tr></thead><tbody>${mine.map(x=>`<tr><td>${x.scope?esc(D.classes[x.scope]):'<b>Overall</b>'}${x.rated<D.provisional?' <span class="soft small">provisional</span>':''}</td><td><b>${x.rating}</b></td><td>${x.peak}</td><td>${x.rated}</td></tr>`).join('')}</tbody></table></div>`:'';
   app.innerHTML=`<button class="back" id="back">← All drivers</button><div class="head"><div><h1>${esc(s.name)}</h1><div class="soft small">${s.last?'Last raced '+esc(s.last):'No starts yet'}${s.rated<D.provisional?', provisional DIR':''}</div></div><div class="big">${val(s.rating)}<i class="unit">DIR</i><div class="soft small" style="font-weight:500;letter-spacing:0;margin-top:6px;text-align:right">${state.scope?`${esc(D.classes[state.scope])}<br>Overall ${val(overallOf.get(s.driver))}`:'Overall'}</div></div></div><div class="bar">${picker()}</div>${tracks.length>1?`<p class="soft small">${only()}</p>`:''}${chart(points)}<div class="tiles">${tiles.map(([k,v])=>`<div><span class="soft small">${k}</span><b>${v}</b></div>`).join('')}</div>${byClass}<h2>Races</h2><p class="soft small">Tap a race to see its full results.</p><div class="wrap"><table><thead><tr><th>Race</th><th>Finish</th><th>Qual</th><th>Laps/Time</th><th>Fast lap</th><th>Field</th><th>Rating</th></tr></thead><tbody>${lines.slice().reverse().slice(0,state.races).map(l=>{const r=D.races[l.race],q=ratingOf(l),c=q?q[1]-q[0]:0;return `<tr class="pick" data-race="${l.race}"><td><button class="link" data-race="${l.race}">${esc(r.label)}</button><br><span class="soft small">${esc(r.date)}, ${esc(r.track)}</span></td><td>${l.dns?'DNS':l.pos+' of '+r.starters}</td><td>${val(l.qual)}</td><td>${esc(l.result)}</td><td>${l.fast===null?'–':l.fast.toFixed(3)}</td><td>${q?q[2]:'–'}</td><td>${q?`${q[1]} <span class="${tone(c)}">${signed(c)}</span>`:'–'}</td></tr>`}).join('')}</tbody></table></div>${lines.length>state.races?'<button class="more" id="moreraces">Show more races</button>':''}<p class="soft small">Field is the strength of the field: the average rating of everyone entered, weighted the way iRacing does it.</p>`;
   const svg=document.getElementById('plot');
@@ -1049,7 +1135,7 @@ details table{margin:0 0 8px}details td,details th{padding:5px 14px}details td:f
 <p class="brand"><a href="./">BRAND</a></p>
 <h1>Live strength of field</h1>
 <div class="bar" id="menu" hidden><select id="track" aria-label="Track"></select></div>
-<div class="soft small" id="sub">TRACK</div>
+<div class="soft small" id="sub"></div>
 <div id="app"><p>Loading…</p></div>
 <p class="soft small">DIR is the Driver Index Rating. Ratings on this page count only races at this track. Class is the rating in that race’s car class. Overall covers every class the driver races here. The big strength of field numbers use class ratings. Strength of field is the average rating of the drivers in a race, weighted the way iRacing does it. Drivers new to a class count as 1350. A race moves to finished when LiveRC posts its result, so this page can run a few minutes behind the track. The + or − is what a driver gained or lost in that race. Only mains change ratings. Ratings here move after each main. The driver ratings page catches up the next morning, and can also show every track combined.</p>
 <p><a href="./">All driver ratings</a></p>
@@ -1095,6 +1181,97 @@ app.addEventListener('toggle',e=>{const n=e.target.dataset.n;if(n)e.target.open?
 async function load(){try{const r=await fetch('live.json?t='+Date.now(),{cache:'no-store'});if(!r.ok)throw 0;J=await r.json();failed=false;choose()}catch{failed=true}draw()}
 load();setInterval(()=>{if(!document.hidden)load()},30000);
 document.addEventListener('visibilitychange',()=>{if(!document.hidden)load()});
+</script></body></html>
+"""
+
+
+CLASS_TEMPLATE = r"""<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex">
+<title>BRAND: class setup</title>
+<style>/*STYLE*/
+a{color:var(--accent);font-weight:600}
+main{padding-bottom:120px}
+select,input{font:inherit;color:inherit;background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:8px 10px;max-width:100%}
+.row{display:grid;gap:8px;padding:12px 14px}
+@media(min-width:640px){.row{grid-template-columns:minmax(0,1fr) 300px;align-items:center}}
+.row select,.row input{width:100%}.row input{margin-top:6px}
+.off .name{color:var(--soft)}
+.hint{color:inherit;background:none;border:1px solid var(--accent);border-radius:8px;padding:3px 9px;margin-top:6px;font-size:.86rem}
+.save{position:fixed;left:0;right:0;bottom:0;background:var(--card);border-top:1px solid var(--line);padding:12px 16px}
+.save div{max-width:888px;margin:0 auto;display:flex;gap:12px;align-items:center;flex-wrap:wrap}
+.go{background:var(--accent);color:var(--bg);border:0;border-radius:8px;padding:10px 16px;font-weight:700}
+.plain{background:none;border:1px solid var(--line);border-radius:8px;padding:9px 14px}
+ol.steps li{margin:4px 0}
+</style></head><body><main>
+<p class="brand"><a href="./">BRAND</a></p>
+<h1>Class setup</h1>
+<p>Choose which classes show up at each track, and combine ones that were typed in differently. Hidden classes leave the menus and class lists. Their races stay on the site and still count toward overall DIR.</p>
+<p><label>Hide a class by itself until it has been raced on <input id="min" type="number" min="1" max="99" style="width:5em"> days</label></p>
+<div id="lists"></div>
+<h2>Put your changes on the site</h2>
+<ol class="steps"><li>Press <b>Save classes.txt</b> below.</li><li>Drag that file onto your <a id="up" href="https://github.com">GitHub upload page</a> and press <b>Commit changes</b>. The name has to be exactly classes.txt.</li><li>On GitHub, go to Actions, Update ratings, Run workflow.</li></ol>
+<p class="soft small">Nothing on the site changes until you do these steps. Only the site’s owner can do them.</p>
+</main><div class="save"><div><button class="go" id="save">Save classes.txt</button><button class="plain" id="copy">Copy the text</button><span id="msg" class="small" role="status"></span></div></div>
+<script>
+const D=/*DATA*/null;
+const esc=s=>String(s??'').replace(/[&<>"']/g,c=>'&#'+c.charCodeAt(0)+';');
+const keyOf=s=>s.normalize('NFKD').replace(/\p{M}/gu,'').replace(/[^\p{L}\p{N}]+/gu,' ').trim().toUpperCase().split(/\s+/).join(' ');
+const $=id=>document.getElementById(id);
+const rawName={};for(const t of D.tracks)for(const c of t.classes)rawName[c.key]??=c.name;
+const nameOf=k=>D.names[k]||rawName[k]||k;
+let min=D.minimum,changed=false;
+// each class: choice is auto, show, hide, into or name
+for(const t of D.tracks)for(const c of t.classes){
+  const own=D.names[c.key];
+  c.choice=c.into?(rawName[c.into]?'into':'name'):own&&own!==c.name?'name':c.display;
+  c.text=c.choice==='name'?nameOf(c.into||c.key):'';}
+const target=(t,k)=>{const seen=new Set();for(;;){if(seen.has(k))return k;seen.add(k);const c=t.classes.find(c=>c.key===k);if(!c)return k;
+  if(c.choice==='into')k=c.into;else if(c.choice==='name'&&keyOf(c.text))k=keyOf(c.text);else return k}};
+function days(t,k){const s=new Set();for(const c of t.classes)if(target(t,c.key)===k)c.days.forEach(d=>s.add(d));return s.size}
+const digits=s=>(s.match(/\d+/g)||[]).join(' ');
+function near(a,b){ // how alike two names are, 0 to 1
+  const m=[...Array(b.length+1).keys()];for(let i=1;i<=a.length;i++){let p=m[0];m[0]=i;for(let j=1;j<=b.length;j++){const q=m[j];m[j]=Math.min(m[j]+1,m[j-1]+1,p+(a[i-1]!==b[j-1]));p=q}}
+  return 1-m[b.length]/Math.max(a.length,b.length)}
+function guess(t,c){let best=null;for(const o of t.classes)if(o!==c&&o.days.length>c.days.length&&digits(o.key)===digits(c.key)){const n=near(c.key,o.key);if(n>=.8&&(!best||n>best.n))best={n,o}}return best&&best.o}
+function status(t,c){
+  if(c.choice==='into')return ['Counts as '+nameOf(c.into),0];
+  if(c.choice==='hide')return ['Hidden',0];
+  if(c.choice==='show')return ['Shown',1];
+  const k=target(t,c.key),n=days(t,k),on=n>=min;
+  return [(c.choice==='name'&&c.text?'Renamed to '+c.text+'. ':'')+(on?'Shown':'Hidden for now, raced on '+n+(n===1?' day':' days')),on]}
+function draw(){
+  $('lists').innerHTML=D.tracks.map((t,ti)=>{
+    const here=t.classes.map(c=>c.key),else_=[...new Set(D.tracks.filter(o=>o!==t).flatMap(o=>o.classes.map(c=>c.key)))].filter(k=>!here.includes(k));
+    return `<h2>${esc(t.name)}</h2><ol class="board">${t.classes.map((c,ci)=>{
+      const [say,on]=status(t,c),g=['auto','show'].includes(c.choice)?guess(t,c):null,opt=(v,l)=>`<option value="${esc(v)}"${v===(c.choice==='into'?'into:'+c.into:c.choice)?' selected':''}>${esc(l)}</option>`;
+      const group=(l,ks)=>ks.length?`<optgroup label="${l}">${ks.slice().sort((a,b)=>nameOf(a).localeCompare(nameOf(b))).map(k=>opt('into:'+k,nameOf(k))).join('')}</optgroup>`:'';
+      return `<li class="row ${on?'':'off'}"><div><span class="name">${esc(c.name)}</span><br><span class="soft small">${c.days.length} race ${c.days.length===1?'day':'days'}, ${c.mains} ${c.mains===1?'main':'mains'}, last ${esc(c.days.at(-1))}</span><br><span class="small">${esc(say)}</span>${g?`<br><button class="hint" data-at="${ti},${ci}" data-into="${esc(g.key)}">Same as ${esc(nameOf(g.key))}? Combine</button>`:''}</div><div><select data-at="${ti},${ci}" aria-label="${esc(c.name)}">${opt('auto','Automatic')}${opt('show','Always show')}${opt('hide','Hide')}${opt('name','Rename')}${group('Combine into',here.filter(k=>k!==c.key))}${group('Combine into a class from another track',else_)}</select>${c.choice==='name'?`<input data-at="${ti},${ci}" value="${esc(c.text)}" placeholder="New name" aria-label="New name for ${esc(c.name)}">`:''}</div></li>`}).join('')}</ol>`}).join('');
+}
+const at=e=>{const [t,c]=e.dataset.at.split(',').map(Number);return D.tracks[t].classes[c]};
+function touch(){changed=true;$('msg').textContent='You have changes that are not saved yet.'}
+$('lists').addEventListener('change',e=>{const c=at(e.target),v=e.target.value;
+  if(e.target.tagName==='INPUT')c.text=v.replace(/[=\n]/g,' ').trim();
+  else if(v.startsWith('into:')){c.choice='into';c.into=v.slice(5)}else{c.choice=v;if(v==='name')c.text=c.text||c.name}
+  touch();draw()});
+$('lists').addEventListener('click',e=>{const b=e.target.closest('.hint');if(!b)return;const c=at(b);c.choice='into';c.into=b.dataset.into;touch();draw()});
+$('min').value=min;$('min').addEventListener('change',e=>{min=Math.max(1,Math.round(+e.target.value)||1);e.target.value=min;touch();draw()});
+function text(){
+  const out=['# Class setup for BRAND. Made on the Class setup page.','MINIMUM DAYS: '+min];
+  for(const t of D.tracks){out.push('','['+t.host.split('.')[0]+']');
+    for(const c of t.classes){
+      if(c.choice==='hide')out.push('HIDE: '+c.name);
+      if(c.choice==='show')out.push('SHOW: '+c.name);
+      if(c.choice==='into')out.push('RENAME: '+c.name.replace(/=/g,' ')+' = '+nameOf(c.into).replace(/=/g,' '));
+      if(c.choice==='name'&&keyOf(c.text))out.push('RENAME: '+c.name.replace(/=/g,' ')+' = '+c.text)}}
+  return out.join('\n')+'\n'}
+const done=m=>{changed=false;$('msg').textContent=m};
+$('save').addEventListener('click',()=>{const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([text()],{type:'text/plain'}));a.download='classes.txt';a.click();setTimeout(()=>URL.revokeObjectURL(a.href),5000);done('Saved to your downloads. Now drag it onto the upload page.')});
+$('copy').addEventListener('click',async()=>{try{await navigator.clipboard.writeText(text());done('Copied.')}catch{$('msg').textContent='Could not copy. Use Save classes.txt instead.'}});
+addEventListener('beforeunload',e=>{if(changed)e.preventDefault()});
+if(D.repo)$('up').href='https://github.com/'+D.repo+'/upload/main';
+draw();
 </script></body></html>
 """
 
