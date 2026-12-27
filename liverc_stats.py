@@ -447,24 +447,36 @@ def rated_field(entries, conf):
     return field if sum(field.values()) >= max(2, int(conf["min_starters"])) else None
 
 
+def rating_scopes(db):
+    """Which ratings a race counts toward: overall and class, and with more
+    than one track also overall and class at that track alone ('@host|class')."""
+    several = db.execute("SELECT COUNT(DISTINCT host) FROM events").fetchone()[0] > 1
+
+    def scopes(host, cls):
+        return (OVERALL, cls) + ((f"@{host}|", f"@{host}|{cls}") if several else ())
+    return scopes
+
+
 def recalculate(db):
     """Rebuild every rating from the first race on, so late or corrected
     results always land in the right order."""
     conf = settings(db)
     start = float(conf["start_rating"])
     driver_of, class_of = aliases(db, "driver"), aliases(db, "class")
+    scopes = rating_scopes(db)
     current, peak, count, history = {}, {}, {}, []
     by_race = {}
     for r in db.execute("SELECT race_id, name_key, laps FROM results ORDER BY race_id, laps = 0, pos"):
         by_race.setdefault(r["race_id"], []).append((driver_of(r["name_key"]), r["laps"] > 0))
-    for race in db.execute("SELECT * FROM races ORDER BY completed, id").fetchall():
+    for race in db.execute("SELECT a.*, e.host FROM races a JOIN events e ON e.id = a.event_id "
+                           "ORDER BY a.completed, a.id").fetchall():
         if not race["main"] and conf["rate_heats"] != "on":
             continue
         field = rated_field(by_race.get(race["id"], []), conf)
         if not field:
             continue
         drivers, started = list(field), list(field.values())
-        for scope in (OVERALL, class_of(race["class_key"])):
+        for scope in scopes(race["host"], class_of(race["class_key"])):
             before = [current.get((scope, d), start) for d in drivers]
             sof = strength_of_field(before)
             for d, old, change in zip(drivers, before, rating_changes(before, started)):
@@ -489,8 +501,9 @@ def collect(db):
     ratings = {(r["scope"], r["driver"]): r for r in db.execute("SELECT * FROM ratings")}
     history = {(r["scope"], r["race_id"], r["driver"]): r for r in db.execute("SELECT * FROM rating_history")}
     names, class_names, races, lines, stats = {}, {}, {}, [], {}
+    scopes, hosts = rating_scopes(db), {}
     for r in db.execute("""
-            SELECT r.*, a.label, a.class, a.class_key, a.main, a.completed, e.name AS event,
+            SELECT r.*, a.label, a.class, a.class_key, a.main, a.completed, e.name AS event, e.host,
                    COALESCE(t.name, e.host) AS track
             FROM results r JOIN races a ON a.id = r.race_id JOIN events e ON e.id = a.event_id
             LEFT JOIN tracks t ON t.host = e.host ORDER BY a.completed, a.id, r.pos"""):
@@ -500,17 +513,19 @@ def collect(db):
         if r["class_key"] == cls or cls not in class_names:
             class_names[cls] = r["class"]
         race = races.setdefault(r["race_id"], {
-            "id": r["race_id"], "date": r["completed"][:10], "track": r["track"], "event": r["event"],
+            "id": r["race_id"], "date": r["completed"][:10], "track": r["track"], "host": r["host"], "event": r["event"],
             "label": r["label"], "cls": cls, "main": r["main"], "starters": 0})
         started = r["laps"] > 0
         race["starters"] += started
         line = {"race": r["race_id"], "driver": driver, "pos": r["pos"], "qual": r["qual"],
                 "result": r["result"], "fast": r["fast"], "cons": r["cons"], "dns": not started}
-        for field, scope in (("all", OVERALL), ("cls", cls)):
+        hosts[r["host"]] = r["track"]
+        mine = scopes(r["host"], cls)
+        for field, scope in zip(("all", "cls", "tall", "tcls"), mine):
             h = history.get((scope, r["race_id"], driver))
             line[field] = [round(h["before"]), round(h["after"]), round(h["sof"])] if h else None
         lines.append(line)
-        for scope in (OVERALL, cls):
+        for scope in mine:
             s = stats.setdefault((scope, driver), dict(
                 mains=0, amains=0, wins=0, awins=0, podiums=0, tqs=0, dns=0, heats=0, laps=0,
                 _pos=0, _gain=0, _gained=0, _cons=0.0, _consn=0, events=set(), last=""))
@@ -551,7 +566,7 @@ def collect(db):
             "avg_gain": round(s["_gain"] / s["_gained"], 2) if s["_gained"] else None,
             "consistency": round(s["_cons"] / s["_consn"], 1) if s["_consn"] else None})
     table.sort(key=lambda d: (-(d["rating"] or 0), d["name"]))
-    return {"stats": table, "classes": class_names, "races": races, "lines": lines}
+    return {"stats": table, "classes": class_names, "races": races, "lines": lines, "tracks": hosts}
 
 
 def find_scope(data, text):
@@ -713,8 +728,12 @@ def rate_lineups(db, events):
     driver_of, class_of = aliases(db, "driver"), aliases(db, "class")
     ratings = {(x["scope"], x["driver"]): x["rating"] for x in db.execute("SELECT * FROM ratings")}
     hidden = {driver_of(make_key(n)) for n in hidden_names()}
+    scopes = rating_scopes(db)
+    for event in events:
+        for x in event["races"]:
+            x["scopes"] = scopes(event["host"], class_of(make_key(split_label(x["label"])[0])))
+            x["overall"], x["class"] = x["scopes"][-2:]     # this track's own ratings if there are several
     for x in every:
-        x["scope"] = class_of(make_key(split_label(x["label"])[0]))
         x["moves"] = {}         # {(scope, driver): (before, after)}
     for x in sorted((x for x in every if x["result"]), key=lambda x: (x["completed"] or "9", x["id"])):
         if not is_main(x["round"], x["label"]) and conf["rate_heats"] != "on":
@@ -727,7 +746,7 @@ def rate_lineups(db, events):
         if saved:               # the ratings already include this race
             x["moves"] = {(h["scope"], h["driver"]): (h["before"], h["after"]) for h in saved}
             continue
-        for scope in (OVERALL, x["scope"]):
+        for scope in x["scopes"]:
             before = [ratings.get((scope, d), start) for d in field]
             for d, old, change in zip(field, before, rating_changes(before, list(field.values()))):
                 ratings[scope, d] = max(FLOOR, old + change)
@@ -742,12 +761,12 @@ def rate_lineups(db, events):
             if y:
                 d.update(pos=y["pos"] if y["laps"] else None, result=y["result"] if y["laps"] else "Did not start")
             if k not in hidden:
-                for scope, value, change in ((x["scope"], "rating", "change"), (OVERALL, "overall", "overall_change")):
+                for scope, value, change in ((x["class"], "rating", "change"), (x["overall"], "overall", "overall_change")):
                     move = x["moves"].get((scope, k))
                     d[value] = round(move[1] if move else ratings.get((scope, k), start))
                     if move:
                         d[change] = round(move[1]) - round(move[0])
-                d["new"] = not y and (x["scope"], k) not in ratings
+                d["new"] = not y and (x["class"], k) not in ratings
             drivers.append(d)
         if not x["result"]:
             drivers.sort(key=lambda d: -(d["rating"] or 0))
@@ -756,7 +775,7 @@ def rate_lineups(db, events):
             return round(strength_of_field(values or [ratings.get((scope, k), start) for k, _, _ in rows]))
         return {"n": x["n"], "label": x["label"], "round": x["round"], "drivers": drivers,
                 "state": state, "results": bool(x["result"]), "rated": bool(x["moves"]),
-                "sof": sof(x["scope"]), "all_sof": sof(OVERALL)}
+                "sof": sof(x["class"]), "all_sof": sof(x["overall"])}
 
     out = []
     for event in events:
@@ -791,6 +810,7 @@ def run_live(db_path, fetch, minutes):
     idle = time.time() - max([x["changed"] for x in old.values()], default=0)
     stop, saved = time.monotonic() + minutes * 60, {h: ({}, {}) for h in hosts}
     names = track_names(db, hosts)
+    recalculate(db)
     while True:
         events, failed = [], []
         for host in hosts:
@@ -918,7 +938,9 @@ const D=/*DATA*/null;
 const app=document.getElementById('app');
 const esc=s=>String(s??'').replace(/[&<>"']/g,c=>'&#'+c.charCodeAt(0)+';');
 const val=(v,s='')=>v===null||v===undefined?'–':v+s;
-const overallOf=new Map(D.stats.filter(s=>s.scope==='').map(s=>[s.driver,s.rating]));
+const statOf=new Map(D.stats.map(s=>[s.scope+'\n'+s.driver,s]));
+const keyFor=cls=>state.track?`@${state.track}|${cls}`:cls;
+const overallOf={get:d=>(statOf.get(keyFor('')+'\n'+d)||{}).rating};
 const signed=n=>n>0?'+'+n:n<0?'−'+-n:'0';
 const tone=n=>n>0?'up':n<0?'down':'soft';
 const byDriver=new Map();
@@ -929,23 +951,20 @@ const byRace=new Map();
 for(const l of D.lines){if(!byRace.has(l.race))byRace.set(l.race,[]);byRace.get(l.race).push(l)}
 const nameOf=new Map(D.stats.map(s=>[s.driver,s.name]));
 const moved=q=>q?`<b>${q[1]}</b><span class="chg ${tone(q[1]-q[0])}">${signed(q[1]-q[0])}</span>`:'–';
-const linesFor=d=>byDriver.get(d).filter(l=>!state.scope||D.races[l.race].cls===state.scope);
-const ratingOf=l=>state.scope?l.cls:l.all;
+const linesFor=d=>byDriver.get(d).filter(l=>(!state.scope||D.races[l.race].cls===state.scope)&&(!state.track||D.races[l.race].host===state.track));
+const ratingOf=l=>state.track?(state.scope?l.tcls:l.tall):(state.scope?l.cls:l.all);
+const tracks=Object.entries(D.tracks).sort((a,b)=>a[1].localeCompare(b[1]));
+const classesAt={};for(const r of Object.values(D.races))(classesAt[r.host]??=new Set()).add(r.cls);
+const only=()=>state.track?`Ratings count only races at ${esc(D.tracks[state.track])}.`:'Ratings count every track.';
 function lastChange(d){const l=linesFor(d).filter(ratingOf).at(-1);return l?ratingOf(l)[1]-ratingOf(l)[0]:0}
-function picker(){return `<select id="scope" aria-label="Class"><option value="">All classes</option>${classes.map(([k,n])=>`<option value="${esc(k)}"${k===state.scope?' selected':''}>${esc(n)}</option>`).join('')}</select>`}
-const tracks=[...new Set(Object.values(D.races).map(r=>r.track))].sort();
-function atTrack(){
-  const m=new Map();
-  for(const l of D.lines){const r=D.races[l.race];if(r.track!==state.track||(state.scope&&r.cls!==state.scope))continue;const s=m.get(l.driver)||{mains:0,wins:0};if(!l.dns&&r.main){s.mains++;if(l.pos===1)s.wins++}m.set(l.driver,s)}
-  return m}
+function picker(){return (tracks.length>1?`<select id="attrack" aria-label="Track"><option value="">All tracks</option>${tracks.map(([h,n])=>`<option value="${esc(h)}"${h===state.track?' selected':''}>${esc(n)}</option>`).join('')}</select>`:'')+`<select id="scope" aria-label="Class"><option value="">All classes</option>${classes.filter(([k])=>!state.track||classesAt[state.track].has(k)).map(([k,n])=>`<option value="${esc(k)}"${k===state.scope?' selected':''}>${esc(n)}</option>`).join('')}</select>`}
 function board(){
-  let all=D.stats.filter(s=>s.scope===state.scope&&s.rating!==null);
-  if(state.track){const m=atTrack();all=all.filter(s=>m.has(s.driver)).map(s=>({...s,...m.get(s.driver)}))}
+  const all=D.stats.filter(s=>s.scope===keyFor(state.scope)&&s.rating!==null);
   const rows=all.map((s,i)=>({...s,rank:i+1})).filter(s=>s.name.toLowerCase().includes(state.query.toLowerCase()));
   document.getElementById('list').innerHTML=rows.length?`<ol class="board">${rows.slice(0,state.limit).map(s=>{const c=lastChange(s.driver);return `<li><button data-driver="${esc(s.driver)}"><span class="rank">${s.rank}</span><span><span class="name">${esc(s.name)}</span><br><span class="soft small">${s.mains} mains, ${s.wins} wins${s.rated<D.provisional?', provisional':''}${state.scope?`<br>Overall rating ${val(overallOf.get(s.driver))}`:''}</span></span><span class="rating">${s.rating}<span class="small ${tone(c)}">${signed(c)}</span></span></button></li>`}).join('')}</ol>${rows.length>state.limit?'<button class="more" id="more">Show more drivers</button>':''}`:'<p>No rated drivers match. Try a shorter name or another class.</p>';
 }
 function home(){
-  app.innerHTML=`<h1>${esc(D.title)}</h1><div class="soft small">${Object.keys(D.races).length} races, updated ${esc(D.made)}</div>${D.live?'<p><a href="live.html" style="color:var(--accent);font-weight:600">Live race strength of field</a></p>':''}${D.note?`<div class="note small">${esc(D.note)}</div>`:''}<div class="bar"><input id="q" type="search" placeholder="Find a driver" aria-label="Find a driver" value="${esc(state.query)}">${tracks.length>1?`<select id="attrack" aria-label="Track"><option value="">All tracks</option>${tracks.map(t=>`<option${t===state.track?' selected':''}>${esc(t)}</option>`).join('')}</select>`:''}${picker()}</div><div id="list"></div><p class="soft small">The small number is the change from each driver’s last rated race. Provisional means fewer than ${D.provisional} rated races.${tracks.length>1?' Picking a track shows the drivers who have raced there, with their mains and wins at that track. Ratings always count every track.':''}</p>`;
+  app.innerHTML=`<h1>${esc(D.title)}</h1><div class="soft small">${Object.keys(D.races).length} races, updated ${esc(D.made)}</div>${D.live?'<p><a href="live.html" style="color:var(--accent);font-weight:600">Live race strength of field</a></p>':''}${D.note?`<div class="note small">${esc(D.note)}</div>`:''}<div class="bar"><input id="q" type="search" placeholder="Find a driver" aria-label="Find a driver" value="${esc(state.query)}">${picker()}</div><div id="list"></div><p class="soft small">The small number is the change from each driver’s last rated race. Provisional means fewer than ${D.provisional} rated races.${tracks.length>1?' '+only():''}</p>`;
   board();
 }
 function chart(points){
@@ -958,22 +977,25 @@ function chart(points){
   return `<div class="chart"><svg id="plot" viewBox="0 0 ${W} ${H}" role="img" aria-label="Rating after each rated race">${grid}<text x="${L}" y="${H-6}">${esc(points[0].d)}</text><text x="${W-R}" y="${H-6}" text-anchor="end">${esc(points.at(-1).d)}</text><polyline fill="none" stroke="var(--accent)" stroke-width="2.5" stroke-linejoin="round" points="${points.map((p,i)=>x(i).toFixed(1)+','+y(p.y).toFixed(1)).join(' ')}"/><circle id="dot" r="5" fill="var(--accent)" stroke="var(--card)" stroke-width="2" cx="${x(points.length-1)}" cy="${y(v.at(-1))}"/></svg><div id="read" class="small soft">${esc(points.at(-1).t)}</div></div>`;
 }
 function profile(){
-  const s=D.stats.find(s=>s.scope===state.scope&&s.driver===state.driver)||D.stats.find(s=>s.scope===''&&s.driver===state.driver);
-  if(s.scope!==state.scope)state.scope='';
+  const find=()=>statOf.get(keyFor(state.scope)+'\n'+state.driver);
+  if(!find())state.scope='';
+  if(!find())state.track='';
+  const s=find();
   const lines=linesFor(state.driver),rated=lines.filter(ratingOf);
   const points=rated.map(l=>{const r=D.races[l.race],q=ratingOf(l);return{y:q[1],d:r.date,t:`${r.date}: ${q[1]} (${signed(q[1]-q[0])}), ${r.label}`}});
   const tiles=[['Mains',s.mains],['Main wins',s.wins],['A-main wins',s.awins],['A-main podiums',s.podiums],['A-main TQs',s.tqs],['Avg finish',val(s.avg_finish)],['Avg places gained',val(s.avg_gain)],['Consistency',val(s.consistency,'%')],['Peak rating',val(s.peak)],['Laps',s.laps.toLocaleString()],['Events',s.events],['No-shows',s.dns]];
-  const mine=D.stats.filter(x=>x.driver===state.driver&&x.rating!==null).sort((a,b)=>(a.scope!=='')-(b.scope!=='')||b.rated-a.rated);
+  const lead=state.track?`@${state.track}|`:'';
+  const mine=D.stats.filter(x=>x.driver===state.driver&&x.rating!==null&&(lead?x.scope.startsWith(lead):x.scope[0]!=='@')).map(x=>({...x,scope:x.scope.slice(lead.length)})).sort((a,b)=>(a.scope!=='')-(b.scope!=='')||b.rated-a.rated);
   const byClass=mine.length?`<h2>Overall and class ratings</h2><div class="wrap"><table class="fit"><thead><tr><th>Class</th><th>Rating</th><th>Peak</th><th>Rated races</th></tr></thead><tbody>${mine.map(x=>`<tr><td>${x.scope?esc(D.classes[x.scope]):'<b>Overall</b>'}${x.rated<D.provisional?' <span class="soft small">provisional</span>':''}</td><td><b>${x.rating}</b></td><td>${x.peak}</td><td>${x.rated}</td></tr>`).join('')}</tbody></table></div>`:'';
-  app.innerHTML=`<button class="back" id="back">← All drivers</button><div class="head"><div><h1>${esc(s.name)}</h1><div class="soft small">${s.last?'Last raced '+esc(s.last):'No starts yet'}${s.rated<D.provisional?', provisional rating':''}</div></div><div class="big">${val(s.rating)}<div class="soft small" style="font-weight:500;letter-spacing:0;margin-top:6px;text-align:right">${state.scope?`${esc(D.classes[state.scope])}<br>Overall ${val(overallOf.get(s.driver))}`:'Overall'}</div></div></div><div class="bar">${picker()}</div>${chart(points)}<div class="tiles">${tiles.map(([k,v])=>`<div><span class="soft small">${k}</span><b>${v}</b></div>`).join('')}</div>${byClass}<h2>Races</h2><p class="soft small">Tap a race to see its full results.</p><div class="wrap"><table><thead><tr><th>Race</th><th>Finish</th><th>Qual</th><th>Laps/Time</th><th>Fast lap</th><th>Field</th><th>Rating</th></tr></thead><tbody>${lines.slice().reverse().slice(0,state.races).map(l=>{const r=D.races[l.race],q=ratingOf(l),c=q?q[1]-q[0]:0;return `<tr class="pick" data-race="${l.race}"><td><button class="link" data-race="${l.race}">${esc(r.label)}</button><br><span class="soft small">${esc(r.date)}, ${esc(r.track)}</span></td><td>${l.dns?'DNS':l.pos+' of '+r.starters}</td><td>${val(l.qual)}</td><td>${esc(l.result)}</td><td>${l.fast===null?'–':l.fast.toFixed(3)}</td><td>${q?q[2]:'–'}</td><td>${q?`${q[1]} <span class="${tone(c)}">${signed(c)}</span>`:'–'}</td></tr>`}).join('')}</tbody></table></div>${lines.length>state.races?'<button class="more" id="moreraces">Show more races</button>':''}<p class="soft small">Field is the strength of the field: the average rating of everyone entered, weighted the way iRacing does it.</p>`;
+  app.innerHTML=`<button class="back" id="back">← All drivers</button><div class="head"><div><h1>${esc(s.name)}</h1><div class="soft small">${s.last?'Last raced '+esc(s.last):'No starts yet'}${s.rated<D.provisional?', provisional rating':''}</div></div><div class="big">${val(s.rating)}<div class="soft small" style="font-weight:500;letter-spacing:0;margin-top:6px;text-align:right">${state.scope?`${esc(D.classes[state.scope])}<br>Overall ${val(overallOf.get(s.driver))}`:'Overall'}</div></div></div><div class="bar">${picker()}</div>${tracks.length>1?`<p class="soft small">${only()}</p>`:''}${chart(points)}<div class="tiles">${tiles.map(([k,v])=>`<div><span class="soft small">${k}</span><b>${v}</b></div>`).join('')}</div>${byClass}<h2>Races</h2><p class="soft small">Tap a race to see its full results.</p><div class="wrap"><table><thead><tr><th>Race</th><th>Finish</th><th>Qual</th><th>Laps/Time</th><th>Fast lap</th><th>Field</th><th>Rating</th></tr></thead><tbody>${lines.slice().reverse().slice(0,state.races).map(l=>{const r=D.races[l.race],q=ratingOf(l),c=q?q[1]-q[0]:0;return `<tr class="pick" data-race="${l.race}"><td><button class="link" data-race="${l.race}">${esc(r.label)}</button><br><span class="soft small">${esc(r.date)}, ${esc(r.track)}</span></td><td>${l.dns?'DNS':l.pos+' of '+r.starters}</td><td>${val(l.qual)}</td><td>${esc(l.result)}</td><td>${l.fast===null?'–':l.fast.toFixed(3)}</td><td>${q?q[2]:'–'}</td><td>${q?`${q[1]} <span class="${tone(c)}">${signed(c)}</span>`:'–'}</td></tr>`}).join('')}</tbody></table></div>${lines.length>state.races?'<button class="more" id="moreraces">Show more races</button>':''}<p class="soft small">Field is the strength of the field: the average rating of everyone entered, weighted the way iRacing does it.</p>`;
   const svg=document.getElementById('plot');
   if(svg){const pts=svg.querySelector('polyline').getAttribute('points').split(' ').map(p=>p.split(','));
     svg.onpointermove=svg.onpointerdown=e=>{const b=svg.getBoundingClientRect(),px=(e.clientX-b.left)/b.width*svg.viewBox.baseVal.width;let k=0;pts.forEach((p,i)=>{if(Math.abs(p[0]-px)<Math.abs(pts[k][0]-px))k=i});const dot=document.getElementById('dot');dot.setAttribute('cx',pts[k][0]);dot.setAttribute('cy',pts[k][1]);document.getElementById('read').textContent=points[k].t}}
 }
 function race(){
-  const r=D.races[state.race],lines=byRace.get(state.race).slice().sort((a,b)=>a.dns-b.dns||a.pos-b.pos),q=lines.find(l=>l.cls),extra=r.hidden||0;
+  const r=D.races[state.race],lines=byRace.get(state.race).slice().sort((a,b)=>a.dns-b.dns||a.pos-b.pos),K=state.track&&lines[0]&&lines[0].tall!==undefined?'tcls':'cls',A=K==='tcls'?'tall':'all',q=lines.find(l=>l[K]),extra=r.hidden||0;
   const back=state.driver===null?'All drivers':nameOf.get(state.driver);
-  app.innerHTML=`<button class="back" id="back">← ${esc(back)}</button><h1>${esc(r.label)}</h1><div class="soft small">${esc([r.date,r.event,r.track].filter(Boolean).join(', '))}</div>${q?`<div class="tiles two"><div><span class="soft small">Field, class ratings</span><b>${q.cls[2]}</b></div><div><span class="soft small">Field, overall ratings</span><b>${q.all[2]}</b></div></div>`:'<p class="soft">This race did not change ratings.</p>'}<h2>Results</h2><div class="wrap"><table class="res"><thead><tr><th>Finish</th><th>Class</th><th>Overall</th><th>Fast lap</th><th>Qual</th><th>Consistency</th></tr></thead><tbody>${lines.map(l=>`<tr class="${l.driver===state.driver?'me':''}"><td><span class="fin"><span class="pos">${l.dns?'–':l.pos}</span><span><button class="link" data-driver="${esc(l.driver)}">${esc(nameOf.get(l.driver))}</button><br><span class="soft small">${l.dns?'Did not start':esc(l.result)}</span></span></span></td><td>${moved(l.cls)}</td><td>${moved(l.all)}</td><td>${l.fast===null?'–':l.fast.toFixed(3)}</td><td>${val(l.qual)}</td><td>${val(l.cons,'%')}</td></tr>`).join('')}</tbody></table></div><p class="soft small">${q?'Ratings are what each driver had right after this race, with the gain or loss below. ':''}${extra?`${extra} hidden ${extra===1?'driver is':'drivers are'} not shown. `:''}Tap a driver to see their page.</p>`;
+  app.innerHTML=`<button class="back" id="back">← ${esc(back)}</button><h1>${esc(r.label)}</h1><div class="soft small">${esc([r.date,r.event,r.track].filter(Boolean).join(', '))}</div>${q?`<div class="tiles two"><div><span class="soft small">Field, class ratings</span><b>${q[K][2]}</b></div><div><span class="soft small">Field, overall ratings</span><b>${q[A][2]}</b></div></div>`:'<p class="soft">This race did not change ratings.</p>'}<h2>Results</h2><div class="wrap"><table class="res"><thead><tr><th>Finish</th><th>Class</th><th>Overall</th><th>Fast lap</th><th>Qual</th><th>Consistency</th></tr></thead><tbody>${lines.map(l=>`<tr class="${l.driver===state.driver?'me':''}"><td><span class="fin"><span class="pos">${l.dns?'–':l.pos}</span><span><button class="link" data-driver="${esc(l.driver)}">${esc(nameOf.get(l.driver))}</button><br><span class="soft small">${l.dns?'Did not start':esc(l.result)}</span></span></span></td><td>${moved(l[K])}</td><td>${moved(l[A])}</td><td>${l.fast===null?'–':l.fast.toFixed(3)}</td><td>${val(l.qual)}</td><td>${val(l.cons,'%')}</td></tr>`).join('')}</tbody></table></div><p class="soft small">${q?'Ratings are what each driver had right after this race, with the gain or loss below. '+(tracks.length>1?only()+' ':''):''}${extra?`${extra} hidden ${extra===1?'driver is':'drivers are'} not shown. `:''}Tap a driver to see their page.</p>`;
 }
 const draw=()=>state.race!==null?race():state.driver===null?home():profile();
 const keep=()=>({track:state.track,scope:state.scope,query:state.query,driver:state.driver,race:state.race,limit:state.limit,races:state.races});
@@ -981,7 +1003,7 @@ function go(change){history.replaceState({...keep(),y:scrollY},'');Object.assign
 addEventListener('popstate',e=>{if(!e.state)return;const {y,...rest}=e.state;Object.assign(state,rest);draw();scrollTo(0,y||0)});
 history.scrollRestoration='manual';history.replaceState(keep(),'');
 app.addEventListener('input',e=>{if(e.target.id==='q'){state.query=e.target.value;state.limit=100;board()}});
-app.addEventListener('change',e=>{if(e.target.id==='attrack'){state.track=e.target.value;state.limit=100;board()}
+app.addEventListener('change',e=>{if(e.target.id==='attrack'){state.track=e.target.value;state.limit=100;if(state.track&&state.scope&&!classesAt[state.track].has(state.scope))state.scope='';draw()}
   if(e.target.id==='scope'){state.scope=e.target.value;state.limit=100;draw()}});
 app.addEventListener('click',e=>{const b=e.target.closest('button')||e.target.closest('tr.pick');if(!b)return;
   if(b.dataset.race!==undefined)go({race:+b.dataset.race});
@@ -1025,7 +1047,7 @@ details table{margin:0 0 8px}details td,details th{padding:5px 14px}details td:f
 <div class="bar" id="menu" hidden><select id="track" aria-label="Track"></select></div>
 <div class="soft small" id="sub">TRACK</div>
 <div id="app"><p>Loading…</p></div>
-<p class="soft small">Class is the rating in that race’s car class. Overall covers every class the driver races. The big strength of field numbers use class ratings. Strength of field is the average rating of the drivers in a race, weighted the way iRacing does it. Drivers new to a class count as 1350. A race moves to finished when LiveRC posts its result, so this page can run a few minutes behind the track. The + or − is what a driver gained or lost in that race. Only mains change ratings. Ratings here move after each main. The driver ratings page catches up the next morning.</p>
+<p class="soft small">Ratings on this page count only races at this track. Class is the rating in that race’s car class. Overall covers every class the driver races here. The big strength of field numbers use class ratings. Strength of field is the average rating of the drivers in a race, weighted the way iRacing does it. Drivers new to a class count as 1350. A race moves to finished when LiveRC posts its result, so this page can run a few minutes behind the track. The + or − is what a driver gained or lost in that race. Only mains change ratings. Ratings here move after each main. The driver ratings page catches up the next morning, and can also show every track combined.</p>
 <p><a href="./">All driver ratings</a></p>
 </main>
 <script>
@@ -1321,7 +1343,7 @@ def main(argv=None):
                 sys.exit("Which driver? " + ", ".join(sorted(keys.values())[:20]) if keys else "No driver matches that.")
             driver = next(iter(keys))
             for s in data["stats"]:
-                if s["driver"] == driver:
+                if s["driver"] == driver and s["scope"][:1] != "@":
                     print("\n" + (data["classes"][s["scope"]] if s["scope"] else f"{s['name']}, all classes"))
                     print("  " + ", ".join(f"{k.replace('_', ' ')} {v}" for k, v in s.items()
                                             if k not in ("scope", "driver", "name") and v is not None))
@@ -1357,7 +1379,8 @@ def main(argv=None):
     elif a.cmd == "export":
         data = collect(db)
         with open("drivers.csv", "w", newline="", encoding="utf-8-sig") as f:
-            rows = [{**s, "class": data["classes"].get(s["scope"], "ALL")} for s in data["stats"]]
+            rows = [{**s, "class": data["classes"].get(s["scope"], "ALL")} for s in data["stats"]
+                    if s["scope"][:1] != "@"]
             w = csv.DictWriter(f, ["class", "name", "rating", "peak", "rated", "events", "mains", "amains", "wins", "awins",
                                    "podiums", "tqs", "avg_finish", "avg_gain", "consistency", "laps", "heats", "dns", "last"],
                                extrasaction="ignore")
